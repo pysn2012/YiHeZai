@@ -1,0 +1,355 @@
+menu "Xiaozhi Assistant"
+
+config OTA_URL
+    string "Default OTA URL"
+    default "https://api.tenclass.net/xiaozhi/ota/"
+    help
+        The application will access this URL to check for new firmwares and server address.
+
+config ENABLE_ONLINE_FIRMWARE_UPGRADE
+    bool "Enable online firmware upgrade (OTA)"
+    default n
+    help
+        Master switch for the two online firmware upgrade entries:
+
+        1. Automatic upgrade at boot, when the server behind OTA_URL returns a
+           newer (or forced) firmware version together with a download URL.
+        2. The MCP tool "self.upgrade_firmware", which downloads and installs a
+           firmware image from an arbitrary URL.
+
+        Neither entry verifies who published the image (no signature check and
+        no project/board check), and the automatic upgrade does not ask the user,
+        so a self-built firmware would be silently replaced. Keep this disabled
+        until the project has its own trusted upgrade channel.
+
+        Disabling it does not affect activation, the server configuration that
+        is delivered by the same endpoint, or flashing over USB.
+
+config ENABLE_ONLINE_ASSETS_DOWNLOAD
+    bool "Enable online assets download"
+    default n
+    help
+        Controls the online update of the assets partition (emotion animations,
+        speech models, fonts): the MCP tool "self.assets.set_download_url" stores
+        a URL, and on the next boot the device erases the assets partition and
+        downloads the new image into it.
+
+        The update is done in place, without a second partition or staging area,
+        so a power loss or network failure in the middle leaves the device without
+        its assets. Keep this disabled until the download becomes fail-safe.
+
+        When disabled, the MCP tool is not registered, and a URL that is already
+        stored is discarded at boot instead of being downloaded.
+
+config DISPLAY_ONLY_TEST
+    bool "Run display-only test build (skip audio/network/app loop)"
+    default n
+    help
+        双目显示隔离测试模式：只初始化板级显示（SPI、双屏、LVGL、眼睛 GIF），
+        跳过小智主应用（音频、WiFi/协议、MCP、按键、UART 机器人协议）。
+        仅用于显示问题隔离测试，量产固件必须保持关闭。
+
+choice
+    prompt "Flash Assets"
+    default FLASH_DEFAULT_ASSETS
+    help
+        Select the assets to flash.
+
+    config FLASH_NONE_ASSETS
+        bool "Do not flash assets"
+    config FLASH_DEFAULT_ASSETS
+        bool "Flash Default Assets"
+    config FLASH_CUSTOM_ASSETS
+        bool "Flash Custom Assets"
+endchoice
+
+config CUSTOM_ASSETS_FILE
+    depends on FLASH_CUSTOM_ASSETS
+    string "Custom Assets File"
+    default "assets.bin"
+    help
+        The custom assets file to flash.
+        It can be a local file relative to the project directory or a remote url.
+
+choice
+    prompt "Default Language"
+    default LANGUAGE_ZH_CN
+    help
+        Select device display language
+
+    config LANGUAGE_ZH_CN
+        bool "Chinese"
+    config LANGUAGE_EN_US
+        bool "English"
+endchoice
+
+choice BOARD_TYPE
+    prompt "Target Board"
+    default BOARD_TYPE_YIHEZAI
+    help
+        Select the physical board hardware implementation.
+        The OTA board type and firmware variant name are configured separately.
+
+    config BOARD_TYPE_YIHEZAI
+        bool "Yi Hezai (奇林波)"
+        depends on IDF_TARGET_ESP32S3
+endchoice
+choice DISPLAY_STYLE
+    prompt "Select display style"
+    default USE_DEFAULT_MESSAGE_STYLE
+    help
+        Select display style for Xiaozhi device
+
+    config USE_DEFAULT_MESSAGE_STYLE
+        bool "Enable default message style"
+
+endchoice
+
+config USE_MULTILINE_CHAT_MESSAGE
+    bool "Use multiline chat message display (default mode only)"
+    depends on USE_DEFAULT_MESSAGE_STYLE
+    default n
+    help
+        When enabled, the chat message area in the default display mode shows
+        multiple wrapped lines that grow upward from the bottom of the screen,
+        with auto-adaptive height.
+        When disabled (default), a single-line horizontally scrolling label
+        is shown at the bottom of the screen.
+
+choice WAKE_WORD_TYPE
+    prompt "Wake Word Implementation Type"
+    default USE_AFE_WAKE_WORD if (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+    default USE_AFE_WAKE_WORD
+    help
+        Choose the type of wake word implementation to use
+
+    config USE_AFE_WAKE_WORD
+        bool "Wakenet model with AFE"
+        depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+        help
+            Support AEC if available, requires ESP32-S3, ESP32-P4, or ESP32-S31 and PSRAM
+
+    config USE_CUSTOM_WAKE_WORD
+        bool "Multinet model (Custom Wake Word)"
+        depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+        help
+            Requires ESP32-S3, ESP32-P4, or ESP32-S31 and PSRAM
+
+endchoice
+
+config CUSTOM_WAKE_WORD
+    string "Custom Wake Word"
+    default "xiao tu dou"
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Custom Wake Word, use pinyin for Chinese, separated by spaces
+
+config CUSTOM_WAKE_WORD_DISPLAY
+    string "Custom Wake Word Display"
+    default "小土豆"
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Greeting sent to the server after wake word detection
+
+config CUSTOM_WAKE_WORD_THRESHOLD
+    int "Custom Wake Word Threshold (%)"
+    default 20
+    range 1 99
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Custom Wake Word Threshold, range 1-99, the smaller the more sensitive, default 20
+
+config CUSTOM_WAKE_WORD_DURATION_MS
+    int "Custom Wake Word decode window (ms)"
+    default 6000
+    range 2000 20000
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        MultiNet reports a timeout and its decoder state is cleared every time this
+        much audio has been processed without a detection. A wake word that happens
+        to straddle such a reset is lost, so a longer window means fewer lost words.
+        Upstream used 3000.
+
+config CUSTOM_WAKE_WORD_RESYNC_IN_SILENCE
+    bool "Reset the MultiNet decode window during silence"
+    default y
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Clear the decoder state while the room is quiet instead of waiting for the
+        timeout, so that a wake word spoken afterwards always starts in a fresh
+        window and is not cut by the periodic timeout reset.
+
+config CUSTOM_WAKE_WORD_AGC
+    bool "Normalize the audio level fed to MultiNet"
+    default y
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Apply a slow automatic gain to the audio on the wake word branch only, so
+        that speech from a distance reaches MultiNet at a usable level. The audio
+        sent to the server is not affected.
+
+config CUSTOM_WAKE_WORD_AGC_MAX_GAIN_DB
+    int "Maximum gain of the wake word level normalization (dB)"
+    default 18
+    range 0 30
+    depends on CUSTOM_WAKE_WORD_AGC
+    help
+        Upper limit of the gain. Higher values help with distant speech but also
+        raise the background noise that MultiNet sees.
+
+config CUSTOM_WAKE_WORD_DUAL_MIC
+    bool "Use both microphones for wake word detection"
+    default y
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        When the board captures two microphones, the firmware selects, block by block
+        while the device is idle, the microphone that stands out most above its own
+        noise floor, and routes it to the wake word front end (ESP-SR AFE_TYPE_SR:
+        linear AEC and VAD on a single microphone), whose output feeds MultiNet.
+        Another microphone is selected when it is at least 10 dB above its own noise
+        floor and 6 dB clearer than the current one, so a wake word is heard whether
+        one or both microphones are connected, including when one of them is covered
+        or facing away. It has to be that much clearer in at least 3 of 4 consecutive
+        blocks (96 ms), so the noise of touching or bumping a microphone does not make
+        the selection jump. The ESP-SR two-microphone array processing (BSS) is not
+        used: measured on this board, it passed only the first microphone to the model.
+
+        The conversation (audio sent to the server, and wake word detection during a
+        conversation) uses the microphone that was selected when the device was
+        woken, locked for the whole conversation. Both front ends are single
+        microphone and never run at the same time.
+
+        Has no effect on boards that capture a single microphone.
+
+config CUSTOM_WAKE_WORD_DIAG
+    bool "Print wake word diagnostics every 10 seconds"
+    default y
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Log the input level, noise floor, applied gain, decode window resets,
+        timeouts (with the text MultiNet decoded) and the inference time.
+        Intended for tuning; can be turned off for release builds.
+
+config CUSTOM_WAKE_WORD2
+    string "Secondary Custom Wake Word (pinyin, empty to disable)"
+    default ""
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Second wake phrase in pinyin (words separated by spaces). Any registered
+        phrase can trigger wake. Empty string disables the second phrase.
+
+config CUSTOM_WAKE_WORD2_DISPLAY
+    string "Secondary Custom Wake Word Display"
+    default ""
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Display name of the secondary wake phrase (sent to the server).
+
+config SEND_WAKE_WORD_DATA
+    bool "Send Wake Word Data"
+    default y
+    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD
+    help
+        Send wake word data to the server as the first message of the conversation and wait for response
+
+config CONVERSATION_AEC_FULL_DUPLEX
+    bool "Use the full-duplex AEC for conversation"
+    default y
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Run the conversation audio front end as ESP-SR AFE_TYPE_FD with
+        AEC_MODE_FD_HIGH_PERF instead of AFE_TYPE_VC with AEC_MODE_VOIP_HIGH_PERF.
+
+        The voice-communication AEC was measured at about 60% of one core on this
+        board (it runs inside the audio input task), which left too little time
+        for the Opus codec task on the same core: playback stuttered and the idle
+        task starved until the task watchdog reset the device. ESP-SR's own
+        benchmark lists the full-duplex AEC at less than half of that cost.
+
+        If the front end cannot be created in this mode, the firmware falls back
+        to the voice-communication mode automatically.
+
+config AUDIO_INPUT_LEVEL_DIAG
+    bool "Print the level of every audio input channel every 10 seconds"
+    default y
+    help
+        Log the peak level of each captured channel (microphones and the playback
+        reference). Used to verify that every microphone delivers a signal and
+        that the microphones are level-matched, which microphone array processing
+        depends on. Can be turned off for release builds.
+
+config WAKE_WORD_AEC_ONLY_WHEN_PLAYING
+    bool "Run AEC for wake word detection only while the speaker is active"
+    default y
+    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD
+    help
+        While the device is only listening for the wake word and nothing is being
+        played, there is no echo to cancel, and the voice-communication AEC with
+        its nonlinear suppression only degrades the speech that reaches the wake
+        word model. With this option the AEC is switched on for wake word
+        detection only while the speaker output is active (so that the wake word
+        can still interrupt playback).
+
+config WAKE_WORD_DETECTION_IN_LISTENING
+    bool "Enable Wake Word Detection in Listening Mode"
+    default n
+    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD
+    help
+        Enable wake word detection while in listening mode.
+        When enabled, the device can detect wake word during listening,
+        which allows interrupting the current conversation.
+        When disabled (default), wake word detection is turned off during listening.
+
+config USE_AUDIO_PROCESSOR
+    bool "Enable AFE Audio Processing"
+    default y
+    depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+    help
+        Enable the shared AFE uplink path with AEC and VAD. Noise suppression
+        is not enabled because this project does not provide an NSNet model.
+        Requires ESP32-S3, ESP32-P4, or ESP32-S31 with PSRAM.
+
+config USE_DEVICE_AEC
+    bool "Enable Device-Side AEC"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        To work properly, device-side AEC requires a clean output reference path from the speaker signal and physical acoustic isolation between the microphone and speaker.
+
+config USE_SERVER_AEC
+    bool "Enable Server-Side AEC (Unstable)"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        To work perperly, server-side AEC requires server support
+
+config USE_AUDIO_DEBUGGER
+    bool "Enable Audio Debugger"
+    default n
+    help
+        Enable audio debugger, send audio data through UDP to the host machine
+
+menu "WiFi Configuration Method"
+    help
+        WiFi Configuration Method Selection
+    config USE_HOTSPOT_WIFI_PROVISIONING
+        bool "Hotspot"
+        default y
+        help
+            Use WiFi Hotspot to transmit WiFi configuration data
+endmenu
+
+config AUDIO_DEBUG_UDP_SERVER
+    string "Audio Debug UDP Server Address"
+    default "192.168.2.100:8000"
+    depends on USE_AUDIO_DEBUGGER
+    help
+        UDP server address, format: IP:PORT, used to receive audio debugging data
+
+config RECEIVE_CUSTOM_MESSAGE
+    bool "Enable Custom Message Reception"
+    default n
+    help
+        Enable custom message reception, allow the device to receive custom messages from the server (preferably through the MQTT protocol)
+
+endmenu

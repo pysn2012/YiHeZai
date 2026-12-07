@@ -1,0 +1,67 @@
+#ifndef YIHEZAI_EYE_DISPLAY_H
+#define YIHEZAI_EYE_DISPLAY_H
+
+#include "display/lcd_display.h"
+#include "eye_gif.h"
+
+#include <esp_timer.h>
+#include <string>
+
+class SecondaryDisplay;  // 前向声明，实现里 include
+
+/**
+ * 主屏（右眼）：继承 SpiLcdDisplay 复用小智显示框架（panel/锁/主题/事件）。
+ *
+ * 开机即眼（2026-11-23 方案 A）：SetupUI 构建完整小智 chrome（保证框架对象有效）
+ * 后立即闩锁进入眼模式——双眼从上电起就是眼睛动画，不再有 ~40s 白底文字期
+ * （原"首次待命才切眼"的两阶段设计已废弃）。
+ *
+ * 必须人看的系统信息（激活码/配网热点+网址/OTA 进度/服务器错误）改走眼模式
+ * 通知条（eye_notification_，挂 screen 顶层的独立 label，不依赖被隐藏的
+ * status_bar_）：
+ *   - ShowNotification → 按调用方时长显示后自动隐藏
+ *   - SetChatMessage(role="system")（Application::Alert 的消息通道）→ 持久显示
+ *   - SetStatus("待命")（DismissAlert）或任一对话消息到达 → 清除
+ * 普通状态字（聆听中/说话中）与对话字幕不上屏；SetEmotion 按情绪词切双眼 GIF。
+ */
+class YiHezaiEyeDisplay : public SpiLcdDisplay {
+public:
+    using SpiLcdDisplay::SpiLcdDisplay;  // 沿用 (io,panel,w,h,ox,oy,mx,my,sxy) 构造签名
+
+    void SetupUI() override;
+    void SetStatus(const char* status) override;
+    void SetChatMessage(const char* role, const char* content) override;
+    void SetEmotion(const char* emotion) override;
+    void ShowNotification(const char* notification, int duration_ms) override;
+    void ShowNotification(const std::string& notification, int duration_ms) override;
+    void ClearChatMessages() override;
+    void SetPreviewImage(std::unique_ptr<LvglImage> image) override {}  // 眼睛屏不显示预览图
+
+    // 注入副屏（板构造里、副屏 SetupUI 之后调用）：镜像转发与双眼同步切眼睛用
+    void SetSecondary(SecondaryDisplay* secondary) { secondary_ = secondary; }
+
+    // 把面板从"无声无息变黑"中拉回：重发初始化序列 + 属性 + DISPON 并整屏重绘。
+    // 用于面板被杂散 DISPOFF/SLPIN 或电源毛刺内部复位后的人工/自愈恢复。
+    void RevivePanel();
+
+private:
+    // 隐藏 chrome、铺底色、启动右眼 GIF、建眼模式通知条，并带动副屏同步切换
+    void EnterEyeMode();
+
+    // 情绪 -> 双眼动画切换（需已持锁）：按文件名查 assets 分区的
+    // emotions/<情绪>_right|_left.rle，未收录情绪回退 neutral，查不到则保持现状
+    void ApplyEmotionEyes(const std::string& emotion);
+
+    // 眼模式系统通知条：显示文本并置顶；duration_ms>0 到时自动隐藏，<=0 持久
+    void ShowEyeNotification(const char* text, int duration_ms);
+    void HideEyeNotification();
+
+    EyeGif eye_gif_;
+    SecondaryDisplay* secondary_ = nullptr;
+    bool eye_mode_ = false;  // 一次性闩锁：进入眼睛模式后不再回退
+    std::string current_emotion_;  // 当前播放的情绪（去重，避免重复重建画布）
+    lv_obj_t* eye_notification_ = nullptr;      // 挂 screen 的独立通知条
+    esp_timer_handle_t eye_notif_timer_ = nullptr;  // 通知自动隐藏定时器
+};
+
+#endif  // YIHEZAI_EYE_DISPLAY_H

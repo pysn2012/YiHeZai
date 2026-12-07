@@ -1,0 +1,22 @@
+## IDF Component Manager Manifest File
+## yihezai 精简清单（2026-11-22）：仅保留 ESP32-S3 WiFi 板必需组件。
+## 版本用 == 钉死为裁剪前 dependencies.lock 的实际锁定值，避免重解析拉新。
+## 传递依赖（自动解析，无需声明）：cjson/dl_fft/esp-dsp/gmf_fft/cmake_utilities
+## 由 esp-sr/esp_audio_effects 等带入；uart-uhci、mqtt 由 esp-ml307 声明拉入。
+dependencies:
+  78/esp-ml307: ==3.6.7            # EspNetwork/EspSsl/Http/WebSocket/Mqtt 网络抽象（WiFi 板依赖）
+  78/esp-wifi-connect: ==3.2.2     # WifiManager/SsidManager/热点配网
+  espressif/esp-sr: ==2.4.7        # wakenet/multinet/vadnet 唤醒与识别
+  espressif/esp_audio_effects: ==1.3.0~1  # AEC/NS/VAD 音频前端
+  espressif/esp_audio_codec: ==2.5.0      # opus 编解码
+  espressif/esp_codec_dev: ==1.5.11       # ES8311/ES7210 设备驱动
+  espressif/esp_lcd_gc9a01: ==2.0.4       # 双圆屏驱动
+  espressif/esp_lvgl_port: ==2.8.0~1      # LVGL 移植层
+  espressif/esp_mmap_assets: ==1.4.0      # assets 分区 mmap（情绪眼动画）
+  espressif/button: ==4.2.3               # BOOT 键
+  lvgl/lvgl: ==9.5.0                      # UI 框架
+  78/xiaozhi-fonts: ==2.0.0               # 字体 + noto-color-emoji_128
+
+  ## Required IDF version
+  idf:
+    version: '>=5.5.2'

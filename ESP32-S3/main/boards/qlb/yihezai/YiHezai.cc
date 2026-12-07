@@ -1,0 +1,373 @@
+#include "application.h"
+#include "button.h"
+#include "codecs/box_audio_codec.h"
+#include "config.h"
+#include "display/lcd_display.h"
+#include "mcp_server.h"
+#include "secondary_display.h"
+#include "wifi_board.h"
+#include "yihezai_eye_display.h"
+
+#include <driver/gpio.h>
+#include <driver/i2c_master.h>
+#include <driver/spi_common.h>
+#include <esp_lcd_gc9a01.h>  // 官方 gc9a01 头文件
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_lcd_panel_vendor.h>
+#include <esp_log.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <esp_heap_caps.h>
+#include <cctype>
+#include <misc/lv_timer.h>
+
+#include <vector>
+
+#include "robot_driver.h"
+
+#define TAG "yi_he_zai"
+
+class YiHezai : public WifiBoard {
+private:
+    i2c_master_bus_handle_t codec_i2c_bus_;
+    Button boot_button_;
+    YiHezaiEyeDisplay* display_;
+    SecondaryDisplay* secondary_display_ = nullptr;  // 副屏（左眼），独立于 Application 框架
+    esp_lcd_panel_handle_t panel1_ = nullptr;        // 右眼面板句柄（keep-alive / revive 用）
+    esp_lcd_panel_handle_t panel2_ = nullptr;        // 左眼面板句柄
+    lv_timer_t* keepalive_timer_ = nullptr;          // 周期重发 DISPON，挡杂散关屏命令
+
+    // I2C初始化
+    void InitializeI2c() {
+        i2c_master_bus_config_t i2c_bus_cfg = {
+            .i2c_port = I2C_NUM_0,
+            .sda_io_num = AUDIO_CODEC_I2C_SDA_PIN,
+            .scl_io_num = AUDIO_CODEC_I2C_SCL_PIN,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            .intr_priority = 0,
+            .trans_queue_depth = 0,
+            .flags =
+                {
+                    .enable_internal_pullup = 1,
+                },
+        };
+        ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &codec_i2c_bus_));
+    }
+
+    // SPI初始化（用于显示屏）
+    void InitializeSpi() {
+        spi_bus_config_t buscfg = {};
+        buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
+        buscfg.miso_io_num = GPIO_NUM_NC;
+        buscfg.sclk_io_num = DISPLAY_CLK_PIN;
+        buscfg.quadwp_io_num = GPIO_NUM_NC;
+        buscfg.quadhd_io_num = GPIO_NUM_NC;
+        buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
+        ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
+    }
+
+    // 按钮初始化
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                EnterWifiConfigMode();
+                return;
+            }
+            app.ToggleChatState();
+        });
+    }
+
+    // 双屏显示屏初始化（双眼 GC9A01，共享 SPI2 总线，仅 CS 不同）
+    void InitializeDisplay() {
+        // GPIO9 是 strapping pin，作为副屏 CS 前先使能内部上拉，防启动期总线争用
+        gpio_pullup_en(GPIO_NUM_9);
+
+        // --- 两组 panel_io，仅 CS 不同，复用同一条 SPI2_HOST 总线（不再 spi_bus_initialize）---
+        esp_lcd_panel_io_handle_t panel_io1 = nullptr;
+        esp_lcd_panel_io_handle_t panel_io2 = nullptr;
+        esp_lcd_panel_io_spi_config_t io1 = {};
+        io1.cs_gpio_num = DISPLAY_CS_PIN;  // GPIO10，主屏/右眼
+        io1.dc_gpio_num = DISPLAY_DC_PIN;
+        io1.spi_mode = DISPLAY_SPI_MODE;
+        io1.pclk_hz = 80 * 1000 * 1000;  // 双屏共享总线,提时钟缩短单笔传输占用(GC9A01 支持 80MHz)
+        io1.trans_queue_depth = 10;
+        io1.lcd_cmd_bits = 8;
+        io1.lcd_param_bits = 8;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI2_HOST, &io1, &panel_io1));
+
+        esp_lcd_panel_io_spi_config_t io2 = io1;  // 复制，仅 CS 不同
+        io2.cs_gpio_num = DISPLAY_CS2_PIN;        // GPIO9，副屏/左眼
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI2_HOST, &io2, &panel_io2));
+
+        // --- 两块 GC9A01：共享 DC/RST，各自独立 CS（句柄存成员 panel1_/panel2_）---
+        esp_lcd_panel_dev_config_t pc1 = {};
+        pc1.reset_gpio_num = DISPLAY_RST_PIN;  // 主屏 panel1 统一管理共享 RST
+        pc1.rgb_ele_order = DISPLAY_RGB_ORDER;
+        pc1.bits_per_pixel = 16;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_gc9a01(panel_io1, &pc1, &panel1_));
+
+        esp_lcd_panel_dev_config_t pc2 = {};
+        pc2.reset_gpio_num = GPIO_NUM_NC;  // 关键：副屏不重复管理共享 RST
+        pc2.rgb_ele_order = DISPLAY_RGB_ORDER;
+        pc2.bits_per_pixel = 16;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_gc9a01(panel_io2, &pc2, &panel2_));
+
+        // 共享 RST=GPIO18，对 panel1_ reset 一次即可同时复位两块屏；不再单独 reset panel2_
+        // （其 reset_gpio_num=NC），然后各自 init（独立 CS，命令隔离）
+        esp_lcd_panel_reset(panel1_);
+        esp_lcd_panel_init(panel1_);
+        esp_lcd_panel_init(panel2_);
+        esp_lcd_panel_invert_color(panel1_, DISPLAY_INVERT_COLOR);
+        esp_lcd_panel_invert_color(panel2_, DISPLAY_INVERT_COLOR);
+        esp_lcd_panel_swap_xy(panel1_, DISPLAY_SWAP_XY);
+        esp_lcd_panel_swap_xy(panel2_, DISPLAY_SWAP_XY);
+        esp_lcd_panel_mirror(panel1_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        esp_lcd_panel_mirror(panel2_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        esp_lcd_panel_disp_on_off(panel1_, true);
+        esp_lcd_panel_disp_on_off(panel2_, true);
+
+        // 给副屏铺底色：必须在下方 new YiHezaiEyeDisplay（其基类 SpiLcdDisplay 构造会启动 LVGL
+        // 刷新任务）之前完成。 否则这里的裸 SPI 操作会和 LVGL 任务对主屏的刷新同时占用共享 SPI2
+        // 总线，触发 spi_hal_setup_trans assert (spi_ll_get_running_cmd(hw) == 0) 导致反复重启。
+        // 深色 0x101010 的 RGB565（(2<<11)|(2<<5)|2）：开机即眼模式下 LVGL 首帧
+        // 是深色眼背景，铺深色避免白->深闪一下。
+        {
+            const uint16_t dark = (2 << 11) | (2 << 5) | 2;  // 0x1042
+            std::vector<uint16_t> line(DISPLAY_WIDTH, dark);
+            for (int y = 0; y < DISPLAY_HEIGHT; y++) {
+                esp_lcd_panel_draw_bitmap(panel2_, 0, y, DISPLAY_WIDTH, y + 1, line.data());
+            }
+        }
+
+        // 先建主屏：SpiLcdDisplay 构造做 lv_init + lvgl_port_init + lvgl_port_add_disp
+        // （全局唯一一次 port 初始化），默认 display = 主屏
+        display_ = new YiHezaiEyeDisplay(panel_io1, panel1_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                         DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
+                                         DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY,
+                                         /*swap_bytes=*/false);  // 素材已预交换为屏端字节序
+
+        // 再建副屏：只调 lvgl_port_add_disp（绝不能走 SpiLcdDisplay，会二次 init port）
+        // 构造内部已 save/restore 默认 display，Application 后续仍命中主屏
+        secondary_display_ =
+            new SecondaryDisplay(panel_io2, panel2_, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X,
+                                 DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        secondary_display_->SetupUI();
+        // 注入副屏：主屏转发状态/提示语（启动期镜像），并在首次进入待命时带动
+        // 双眼同步切 GIF（必须在副屏 SetupUI 之后，镜像控件才已就绪）
+        display_->SetSecondary(secondary_display_);
+
+        // --- 显示 keep-alive：周期向双眼重发 DISPON(0x29) ---
+        // 现象：进入待命一段时间后单眼（右眼）无声无息变黑——日志/调度/总线全部正常，
+        // 且背光(GPIO38 单路驱动双眼)与 RST(GPIO18 双屏共享)任一被触发都会双眼齐黑，
+        // 可排除软件与板级走线。结论：面板本体被杂散 DISPOFF/SLPIN 或电源毛刺内部
+        // 复位（GC9A01 复位默认即 sleep + display off，中招后永不自愈）。
+        // 每 10s 在 LVGL 任务上下文重发 DISPON（与同步 flush 天然串行，总线安全），
+        // 杂散 DISPOFF 最坏 10s 自愈；面板复位/SLPIN 场景由 self.display.revive 完整恢复。
+        {
+            DisplayLockGuard lock(display_);  // 创建 lv_timer 必须持 LVGL 锁
+            keepalive_timer_ = lv_timer_create(
+                [](lv_timer_t* t) {
+                    auto* self = static_cast<YiHezai*>(lv_timer_get_user_data(t));
+                    if (self->panel1_ != nullptr) {
+                        esp_lcd_panel_disp_on_off(self->panel1_, true);
+                    }
+                    if (self->panel2_ != nullptr) {
+                        esp_lcd_panel_disp_on_off(self->panel2_, true);
+                    }
+                },
+                10 * 1000, this);
+        }
+    }
+
+    void InitializeTools() {
+        auto& mcp_server = McpServer::GetInstance();
+        // 基础动作控制
+        mcp_server.AddTool(
+            "self.robot.basic_control",
+            "控制机器人持续执行基础动作。机器人支持以下动作：\n"
+            "forward: 向前移动\nbackward: 向后移动\nturn_left: 向左转\nturn_right: 向右转\nstop: "
+            "立即停止当前动作",
+            PropertyList({
+                Property("action", kPropertyTypeString),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                const std::string& action = properties["action"].value<std::string>();
+                // 将字符串动作映射为动作码,封装成自定义帧通过 UART 发送
+                bool ok = robot_send_command(action.c_str());
+                ESP_LOGI(TAG, "action = %s, send %s", action.c_str(), ok ? "ok" : "failed");
+                if (ok) {
+                    return "机器人已执行动作：" + action;
+                } else {
+                    return "无法识别的动作：" + action +
+                           ",请从 forward/backward/turn_left/turn_right/stop 中选择";
+                }
+            });
+
+        mcp_server.AddTool(
+            "self.robot.get_message",
+            "获取机器人舵机板的状态信息("
+            "运行状态、错误码、电源电压、板温、各舵机角度、左右轮转速、剩余电量)。\n"
+            "根据用户询问的内容,用英文逗号分隔选择要返回的字段(可组合),取值如下：\n"
+            "status: 运行状态(空闲/运行中/异常/急停)\n"
+            "error: 错误码(仅在状态为异常时返回原因,正常时忽略)\n"
+            "voltage: 电源电压\n"
+            "temperature: 板温\n"
+            "servo: 各舵机角度(左手臂、右手臂、脖子俯仰、脖子转动)\n"
+            "speed: 左右轮转速\n"
+            "battery: 剩余电量\n"
+            "传 'all' 或不传表示返回全部字段。例如：用户问\"电压和电量\"时传 'voltage,battery'；"
+            "用户问\"舵机角度\"时传 'servo'。",
+            PropertyList({
+                Property("fields", kPropertyTypeString, std::string("all")),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                // 解析用户询问的字段,只播报请求的数据
+                std::string fields = "all";
+                try {
+                    fields = properties["fields"].value<std::string>();
+                } catch (const std::exception&) {
+                    fields = "all";
+                }
+                // 转小写,大小写不敏感
+                for (auto& c : fields) {
+                    c = (char)tolower((unsigned char)c);
+                }
+                uint32_t mask = 0;
+                if (fields == "all" || fields.empty()) {
+                    mask = ROBOT_FIELD_ALL;
+                } else {
+                    if (fields.find("status") != std::string::npos)
+                        mask |= ROBOT_FIELD_STATUS;
+                    if (fields.find("error") != std::string::npos)
+                        mask |= ROBOT_FIELD_ERROR;
+                    if (fields.find("voltage") != std::string::npos)
+                        mask |= ROBOT_FIELD_VOLTAGE;
+                    if (fields.find("temperature") != std::string::npos)
+                        mask |= ROBOT_FIELD_TEMPERATURE;
+                    if (fields.find("servo") != std::string::npos)
+                        mask |= ROBOT_FIELD_SERVO;
+                    if (fields.find("speed") != std::string::npos)
+                        mask |= ROBOT_FIELD_SPEED;
+                    if (fields.find("battery") != std::string::npos)
+                        mask |= ROBOT_FIELD_BATTERY;
+                }
+
+                char buffer[256];  // 分配固定大小缓冲区
+                // 查询最新状态(单槽缓存,只保留最新一帧)并按掩码选择性格式化
+                robot_recv_mesg_ex(buffer, sizeof(buffer), mask);
+                ESP_LOGI(TAG, "recv msg = %s", buffer);
+                // 返回的中文自然语言会作为工具结果发送给大模型,
+                // 小智最终以语音形式向用户播报该状态信息
+                return std::string(buffer);
+            });
+
+        // 眼睛屏黑屏自愈：进入待命一段时间后单眼可能被杂散 DISPOFF/SLPIN 或电源
+        // 毛刺复位关黑（详见 InitializeDisplay 里 keep-alive 注释）。此工具重发面板
+        // 初始化序列并整屏重绘，无需重启设备即可恢复，也用于现场验证根因。
+        mcp_server.AddTool(
+            "self.display.revive",
+            "重新初始化眼睛显示屏。当某一只眼睛（或双眼）显示变黑但语音交互仍正常时调用"
+            "（无需重启设备），可将屏幕从异常关断状态恢复。",
+            PropertyList(),
+            [this](const PropertyList& properties) -> ReturnValue {
+                ESP_LOGW(TAG, "display revive requested via MCP");
+                display_->RevivePanel();
+                if (secondary_display_ != nullptr) {
+                    secondary_display_->RevivePanel();
+                }
+                return "双眼屏幕已重新初始化";
+            });
+    }
+
+public:
+    // 构造函数
+    YiHezai() : boot_button_(BOOT_BUTTON_GPIO) {
+        LogResetReason();
+        // display-only 测试模式只保留显示链路（SPI + 双屏 + LVGL + 背光 + 健康监测）。
+        // GetAudioCodec() 为惰性静态构造，此模式下无人调用，codec/I2C 均不会触碰
+#if !CONFIG_DISPLAY_ONLY_TEST
+        InitializeI2c();
+#endif
+        InitializeSpi();
+        InitializeDisplay();
+#if !CONFIG_DISPLAY_ONLY_TEST
+        InitializeButtons();
+        InitializeTools();
+        // UART 最后初始化：其后台 RX 任务(优先级 5、钉核 0)若在启动早期就绪，
+        // 会抢占干扰 I2C/SPI/LVGL 等组件初始化，故放在其他组件完成之后。
+        uart_init();
+#endif
+        // 恢复背光亮度（PwmBacklight 初始 duty=0，必须调用才能点亮屏幕）
+        if (GetBacklight()) {
+            GetBacklight()->RestoreBrightness();
+        }
+        StartHealthMonitor();
+    }
+
+private:
+    // ---- 崩溃取证：复位原因 + 周期健康日志 ----
+    // "偶发死机"根因未定位，先保证每次异常都留下证据：
+    // 1) 开机解码 esp_reset_reason()，区分 看门狗/panic/欠压/上电；
+    // 2) 30s 一条堆趋势日志，min（历史最低水位）持续下探 = 泄漏，
+    //    配合 ESP_TASK_WDT_PANIC 的自愈重启，事后可从串口日志还原现场。
+    static void LogResetReason() {
+        const char* reason;
+        switch (esp_reset_reason()) {
+            case ESP_RST_POWERON:   reason = "POWERON 上电"; break;
+            case ESP_RST_SW:        reason = "SW 软件重启/OTA"; break;
+            case ESP_RST_PANIC:     reason = "PANIC 异常崩溃"; break;
+            case ESP_RST_INT_WDT:   reason = "INT_WDT 中断看门狗"; break;
+            case ESP_RST_TASK_WDT:  reason = "TASK_WDT 任务饿死"; break;
+            case ESP_RST_WDT:       reason = "WDT 其他看门狗"; break;
+            case ESP_RST_BROWNOUT:  reason = "BROWNOUT 欠压"; break;
+            case ESP_RST_DEEPSLEEP: reason = "DEEPSLEEP"; break;
+            default:                reason = "其他"; break;
+        }
+        ESP_LOGI(TAG, "reset reason: %s", reason);
+    }
+
+    void StartHealthMonitor() {
+        const esp_timer_create_args_t args = {
+            .callback = [](void*) {
+                // free=当前内部堆余量 min=历史最低(单调，持续下探即泄漏)
+                // psram=外部堆余量 largest=内部最大连续块(碎片化/大分配失败指标)
+                ESP_LOGI(TAG, "health: heap=%u min=%u psram=%u largest_int=%u",
+                         static_cast<unsigned>(esp_get_free_heap_size()),
+                         static_cast<unsigned>(esp_get_minimum_free_heap_size()),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+            },
+            .name = "health_mon",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&args, &health_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(health_timer_, 30 * 1000000ULL));
+    }
+
+    esp_timer_handle_t health_timer_ = nullptr;
+
+    // 获取音频编解码器
+    virtual AudioCodec* GetAudioCodec() override {
+        static BoxAudioCodec audio_codec(
+            codec_i2c_bus_, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE, AUDIO_I2S_GPIO_MCLK,
+            AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
+            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,
+            AUDIO_INPUT_REFERENCE, AUDIO_INPUT_GAIN, -1, 0.0f, AUDIO_INPUT_DUAL_MIC);
+        return &audio_codec;
+    }
+
+    // 获取显示屏
+    virtual Display* GetDisplay() override { return display_; }
+
+    // 获取背光控制
+    virtual Backlight* GetBacklight() override {
+        static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
+        return &backlight;
+    }
+};
+
+// 注册开发板
+DECLARE_BOARD(YiHezai);

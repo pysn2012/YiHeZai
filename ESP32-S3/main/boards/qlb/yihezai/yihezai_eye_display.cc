@@ -1,0 +1,275 @@
+#include "yihezai_eye_display.h"
+
+#include "assets.h"
+#include "assets/lang_config.h"
+#include "config.h"
+#include "secondary_display.h"
+#include "sync_flush.h"
+
+#include <esp_lcd_panel_ops.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+
+#include <cstring>
+
+static const char* TAG_EYE = "YiHezaiEye";
+
+// CMake EMBED_FILES 嵌入的右眼动画（tools/gif_to_rgb565.py 预解码的 RGB565 RLE）
+extern const char right_eye_rle_start[] asm("_binary_right_eye_rle_start");
+extern const char right_eye_rle_end[] asm("_binary_right_eye_rle_end");
+
+void YiHezaiEyeDisplay::SetupUI() {
+    {
+        DisplayLockGuard lock(this);
+        // 装在父类 SetupUI 之前：父类创建的任何控件失效都会触发刷屏，让主屏尽早
+        // 进入同步模式（与副屏共用 SPI2，交错即 crash，见 sync_flush.h；主屏构造到
+        // 这里的启动窗口内仍异步，若启动期仍 crash 请把 Install 挪进 SpiLcdDisplay
+        // 构造函数 add_disp 之后）。panel_io_/panel_ 是 LcdDisplay 的 protected 成员，
+        // 若 fork 字段名不同请对应改。
+        SpiSyncFlush::Install(display_, panel_, panel_io_, "main");
+    }
+
+    // 构建完整小智 chrome（status_bar_/chat_message_label_/emoji 等），保证框架
+    // 后续调用（SetChatMessage/UpdateStatusBar/…）不崩——随后立即进眼模式：
+    // 双眼从上电起就是眼睛，无白底文字期。系统信息走眼模式通知条（EnterEyeMode
+    // 里创建），激活码/配网等对用户可见。
+    SpiLcdDisplay::SetupUI();
+    EnterEyeMode();
+}
+
+void YiHezaiEyeDisplay::EnterEyeMode() {
+    if (eye_mode_) {
+        return;
+    }
+    eye_mode_ = true;  // 一次性闩锁，先置位防重入（副屏切换失败也不重试）
+    ESP_LOGI(TAG_EYE, "entering eye mode at boot (both eyes to GIF)");
+
+    {
+        DisplayLockGuard lock(this);
+
+        // 隐藏全部 chrome：眼睛屏不显示状态栏/字幕/表情/预览
+        auto hide = [](lv_obj_t* o) {
+            if (o) {
+                lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+            }
+        };
+        hide(top_bar_);
+        hide(status_bar_);
+        hide(content_);
+        hide(container_);
+        hide(side_bar_);
+        hide(bottom_bar_);
+        hide(chat_message_label_);
+        hide(emoji_box_);
+        hide(emoji_label_);
+        hide(emoji_image_);
+        hide(preview_image_);
+        hide(notification_label_);  // 挂在 status_bar_ 上，随容器一起隐藏
+        hide(low_battery_popup_);
+
+        // 主屏铺右眼 GIF。display_ 是 LvglDisplay 的 protected 成员。
+        lv_obj_t* scr = lv_display_get_screen_active(display_);
+        lv_obj_set_style_bg_color(scr, lv_color_hex(0x101010), 0);
+        eye_gif_.Build(scr, right_eye_rle_start, right_eye_rle_end - right_eye_rle_start);
+        eye_gif_.Start();
+
+        // 眼模式系统通知条：独立挂 screen 顶层（框架 notification_label_ 随
+        // status_bar_ 隐藏不可用），承载激活码/配网提示/OTA 进度等必须人看的信息
+        eye_notification_ = lv_label_create(scr);
+        LV_FONT_DECLARE(font_noto_sans_basic_20_4);
+        lv_obj_set_style_text_font(eye_notification_, &font_noto_sans_basic_20_4, 0);
+        lv_obj_set_style_text_color(eye_notification_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_color(eye_notification_, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(eye_notification_, LV_OPA_70, 0);
+        lv_obj_set_style_radius(eye_notification_, 8, 0);
+        lv_obj_set_style_pad_all(eye_notification_, 6, 0);
+        lv_obj_set_width(eye_notification_, 200);  // 圆屏（r=120）上部弦宽内
+        lv_label_set_long_mode(eye_notification_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        lv_obj_set_style_text_align(eye_notification_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(eye_notification_, LV_ALIGN_TOP_MID, 0, 20);
+        lv_obj_add_flag(eye_notification_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_to_index(eye_notification_, -1);  // 置顶（GIF 之上）
+
+        esp_timer_create_args_t notif_timer_args = {
+            .callback =
+                [](void* arg) {
+                    auto* self = static_cast<YiHezaiEyeDisplay*>(arg);
+                    DisplayLockGuard lock(self);
+                    if (self->eye_notification_ != nullptr) {
+                        lv_obj_add_flag(self->eye_notification_, LV_OBJ_FLAG_HIDDEN);
+                    }
+                },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "eye_notif",
+            .skip_unhandled_events = false,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&notif_timer_args, &eye_notif_timer_));
+    }
+
+    // 副屏同步切左眼（副屏 EnterEyeMode 自行持锁，与本屏共用全局递归锁）
+    if (secondary_ != nullptr) {
+        secondary_->EnterEyeMode();
+    }
+}
+
+void YiHezaiEyeDisplay::ShowEyeNotification(const char* text, int duration_ms) {
+    DisplayLockGuard lock(this);
+    if (eye_notification_ == nullptr) {
+        return;
+    }
+    lv_label_set_text(eye_notification_, text ? text : "");
+    lv_obj_remove_flag(eye_notification_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_to_index(eye_notification_, -1);  // 情绪 GIF 重建后仍保持顶层
+    if (duration_ms > 0 && eye_notif_timer_ != nullptr) {
+        esp_timer_stop(eye_notif_timer_);
+        esp_timer_start_once(eye_notif_timer_, static_cast<int64_t>(duration_ms) * 1000);
+    }
+}
+
+void YiHezaiEyeDisplay::HideEyeNotification() {
+    DisplayLockGuard lock(this);
+    if (eye_notification_ == nullptr) {
+        return;
+    }
+    if (eye_notif_timer_ != nullptr) {
+        esp_timer_stop(eye_notif_timer_);
+    }
+    lv_obj_add_flag(eye_notification_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void YiHezaiEyeDisplay::SetStatus(const char* status) {
+    if (eye_mode_) {
+        // 回待命（DismissAlert/配网完成）时清掉持久系统通知（激活码/配网提示）
+        if (status != nullptr && strcmp(status, Lang::Strings::STANDBY) == 0) {
+            HideEyeNotification();
+        }
+        return;  // 眼模式：状态字（聆听中/说话中/时钟等）不上屏
+    }
+    if (secondary_ != nullptr) {
+        secondary_->MirrorStatus(status ? status : "");  // 副屏镜像状态文本
+    }
+    LvglDisplay::SetStatus(status);
+    if (status != nullptr && strcmp(status, Lang::Strings::STANDBY) == 0) {
+        EnterEyeMode();
+    }
+}
+
+void YiHezaiEyeDisplay::SetChatMessage(const char* role, const char* content) {
+    if (eye_mode_) {
+        // 眼模式下聊天/系统消息一律不上屏（保持双眼纯净）：启动期 UserAgent、
+        // 网络连接状态、服务器消息、对话字幕等全部静默（串口日志可查）。
+        // 必须人看的激活码/配网提示由 Application::Alert 走 ShowNotification
+        // 持久通知条通道，不经此函数。
+        return;
+    }
+    if (secondary_ != nullptr) {
+        secondary_->MirrorChatMessage(content ? content : "");  // 副屏镜像提示语
+    }
+    LcdDisplay::SetChatMessage(role, content);
+}
+
+void YiHezaiEyeDisplay::SetEmotion(const char* emotion) {
+    if (eye_mode_) {
+        // 眼睛模式：按情绪切换双眼动画（LLM 下发的 21 个标准情绪词各自对应一组
+        // GIF），当前情绪同时写到调试覆盖层（与实测 FPS 同屏显示）。
+        ESP_LOGI(TAG_EYE, "emotion=%s", emotion ? emotion : "(null)");
+        DisplayLockGuard lock(this);  // status_/眼睛切换均需持锁
+        eye_gif_.SetStatusText(emotion ? emotion : "");
+        ApplyEmotionEyes(emotion ? emotion : "");
+        return;
+    }
+    // 阶段一走原生表现：开机 robot_2 logo、配网 gear、资源下载 cloud_download 等
+    LcdDisplay::SetEmotion(emotion);
+}
+
+void YiHezaiEyeDisplay::ApplyEmotionEyes(const std::string& emotion) {
+    // 文件名即情绪名：assets 分区 emotions 打包的 <情绪>_right.rle（见
+    // main/CMakeLists.txt 的 DEFAULT_ASSETS_EXTRA_FILES）。
+    // 双眼统一使用 _right 素材：两屏显示配置相同，同素材保证像素级一致
+    //（_left 系已废弃不再读取）。
+    // 未收录的情绪（robot_2/gear/cloud_off 等非 LLM 标准词）回退 neutral；
+    // 连 neutral 都查不到（素材未打包或被服务器 OTA 资产覆盖）则保持当前动画。
+    static const char* kFallback = "neutral";
+    std::string base = emotion;
+
+    auto lookup = [&base](void*& data, size_t& size) {
+        auto& assets = Assets::GetInstance();
+        return assets.GetAssetData(base + "_right.rle", data, size);
+    };
+
+    void* data = nullptr;
+    size_t data_size = 0;
+    if (!lookup(data, data_size)) {
+        if (base == kFallback) {
+            return;  // neutral 也没有：保持现状（内置默认眼或当前情绪）
+        }
+        base = kFallback;
+        if (!lookup(data, data_size)) {
+            return;
+        }
+    }
+    if (base == current_emotion_) {
+        return;  // 同情绪不重建：状态机每次回 Idle 都重发 neutral，避免画布反复重分配
+    }
+
+    // 主屏先换，副屏随后（ApplyEyeGif 自行持锁）；两眼先后 Build 期间注册表
+    // 始终有一眼在线，公共时间线不重锚，切换前后双眼相位保持一致。
+    lv_obj_t* scr = lv_display_get_screen_active(display_);
+    eye_gif_.Build(scr, data, data_size);
+    eye_gif_.Start();
+    if (secondary_ != nullptr) {
+        secondary_->ApplyEyeGif(data, data_size);
+    }
+    current_emotion_ = base;
+    // 新 GIF 对象在通知条之上，重置顶保证系统通知可见性
+    if (eye_notification_ != nullptr &&
+        !lv_obj_has_flag(eye_notification_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_move_to_index(eye_notification_, -1);
+    }
+    ESP_LOGI(TAG_EYE, "eyes switched to '%s' (from '%s')", base.c_str(), emotion.c_str());
+}
+
+void YiHezaiEyeDisplay::ShowNotification(const char* notification, int duration_ms) {
+    if (eye_mode_) {
+        // OTA 进度/版本提示等：按调用方时长叠加显示，不遮挡常驻眼睛主体
+        ShowEyeNotification(notification, duration_ms);
+        return;
+    }
+    LvglDisplay::ShowNotification(notification, duration_ms);
+}
+
+void YiHezaiEyeDisplay::ShowNotification(const std::string& notification, int duration_ms) {
+    if (eye_mode_) {
+        ShowEyeNotification(notification.c_str(), duration_ms);
+        return;
+    }
+    LvglDisplay::ShowNotification(notification, duration_ms);
+}
+
+void YiHezaiEyeDisplay::ClearChatMessages() {
+    if (eye_mode_) {
+        return;  // chrome 已隐藏，无需清理
+    }
+    LcdDisplay::ClearChatMessages();
+}
+
+void YiHezaiEyeDisplay::RevivePanel() {
+    if (panel_ == nullptr) {
+        return;
+    }
+    DisplayLockGuard lock(this);  // 与 LVGL 刷新任务串行，独占总线后再动面板
+    ESP_LOGW(TAG_EYE, "reviving primary panel (re-init registers, no hw reset)");
+    // 绝不能调 esp_lcd_panel_reset()：RST(GPIO18) 与副屏共享，会把另一只眼一起带走。
+    // esp_lcd_panel_init() 只重发寄存器初始化表（含 SLPOUT），足以把被杂散
+    // DISPOFF/SLPIN 或内部复位（GC9A01 复位默认 sleep + display off）的面板拉回来。
+    esp_lcd_panel_init(panel_);
+    // init 表会覆盖 MADCTL/INV 等寄存器，按启动序列（YiHezai.cc InitializeDisplay）重发属性
+    esp_lcd_panel_invert_color(panel_, DISPLAY_INVERT_COLOR);
+    esp_lcd_panel_swap_xy(panel_, DISPLAY_SWAP_XY);
+    esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+    esp_lcd_panel_disp_on_off(panel_, true);
+    if (display_ != nullptr) {
+        lv_obj_invalidate(lv_display_get_screen_active(display_));  // 触发整屏重绘
+    }
+}

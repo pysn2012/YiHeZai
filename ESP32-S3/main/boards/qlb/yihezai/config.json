@@ -1,0 +1,25 @@
+{
+    "manufacturer": "qlb",
+    "type": "yihezai",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "yihezai",
+            "sdkconfig_append": [
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_USE_CUSTOM_WAKE_WORD=y",
+                "CONFIG_CUSTOM_WAKE_WORD=\"yi he zai\"",
+                "CONFIG_CUSTOM_WAKE_WORD_DISPLAY=\"易盒崽\"",
+                "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=10",
+                "CONFIG_SEND_WAKE_WORD_DATA=y",
+                "CONFIG_WAKE_WORD_DETECTION_IN_LISTENING=y",
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_SR_MN_CN_MULTINET7_QUANT=y",
+                "CONFIG_RECEIVE_CUSTOM_MESSAGE=y",
+                "CONFIG_USE_AUDIO_DEBUGGER=n",
+                "CONFIG_FREERTOS_HZ=1000",
+                "CONFIG_ESP_TASK_WDT_PANIC=y"
+            ]
+        }
+    ]
+}
