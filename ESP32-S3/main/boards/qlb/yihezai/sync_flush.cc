@@ -8,6 +8,11 @@
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_system.h>
+#include <esp_timer.h>
+
+// 完成事件丢失时读取驱动层的事务结果和 SPI2 的中断/命令寄存器，给定位留现场
+#include <driver/spi_master.h>
+#include <soc/spi_struct.h>
 
 static const char* TAG_SYNC = "SpiSyncFlush";
 static const char* kSlotNames[2] = {"#0", "#1"};  // name 未传时的兜底标识
@@ -23,10 +28,67 @@ bool IRAM_ATTR SpiSyncFlush::OnTransDone(esp_lcd_panel_io_handle_t /*io*/,
                                          esp_lcd_panel_io_event_data_t* /*edata*/,
                                          void* user_ctx) {
     auto* ctx = static_cast<Ctx*>(user_ctx);
+    ctx->isr_done_us = esp_timer_get_time();  // IRAM 常驻、只读系统计数器，可在中断里调用
     BaseType_t woken = pdFALSE;
     xSemaphoreGiveFromISR(ctx->done, &woken);
+    ctx->diag_gives = ctx->diag_gives + 1;  // 只有中断写、任务读的 32 位计数
     lv_display_flush_ready(ctx->disp);  // 与官方 ISR 行为一致
     return woken == pdTRUE;
+}
+
+// 等待时间统计：只留最大值和 5 档直方图，随 10 s 的 diag 行打出，不增加日志条数。
+// 另外按时间戳把等待拆成三段：
+//   cmd    提交 → DMA 挂上总线：发 CASET/RASET/RAMWR，在 LVGL 任务里轮询等结果，任务被抢占就会变长；
+//   isr    DMA 挂上总线 → 完成回调：纯 DMA 传输 + 中断响应，与任务调度无关；
+//   resume 完成回调 → LVGL 任务恢复：任务什么时候才排到 CPU。
+// 实测对话时 3%~4% 的块要等 10~55 ms；三段分开后才能判断慢的是任务调度（cmd/resume 大）
+// 还是 DMA 或中断（isr 大）。
+void SpiSyncFlush::RecordWait(Ctx* ctx, uint32_t wait_ms) {
+    if (wait_ms > ctx->diag_max_wait_ms) {
+        ctx->diag_max_wait_ms = wait_ms;
+    }
+    int bucket = 4;
+    if (wait_ms < 2) {
+        bucket = 0;
+    } else if (wait_ms < 10) {
+        bucket = 1;
+    } else if (wait_ms < 100) {
+        bucket = 2;
+    } else if (wait_ms < 1000) {
+        bucket = 3;
+    }
+    ctx->diag_wait_hist[bucket]++;
+
+    int64_t cmd_delta_us = ctx->queued_us - ctx->submit_us;
+    int64_t isr_delta_us = ctx->isr_done_us - ctx->queued_us;
+    int64_t resume_delta_us = esp_timer_get_time() - ctx->isr_done_us;
+    if (cmd_delta_us < 0) {
+        cmd_delta_us = 0;
+    }
+    if (isr_delta_us < 0) {
+        isr_delta_us = 0;
+    }
+    if (resume_delta_us < 0) {
+        resume_delta_us = 0;
+    }
+    const uint32_t cmd_ms = static_cast<uint32_t>(cmd_delta_us / 1000);
+    const uint32_t isr_ms = static_cast<uint32_t>(isr_delta_us / 1000);
+    const uint32_t resume_ms = static_cast<uint32_t>(resume_delta_us / 1000);
+    if (cmd_ms > ctx->diag_max_cmd_ms) {
+        ctx->diag_max_cmd_ms = cmd_ms;
+    }
+    if (cmd_ms >= 10) {
+        ctx->diag_cmd_ge10ms++;
+    }
+    if (isr_ms > ctx->diag_max_isr_ms) {
+        ctx->diag_max_isr_ms = isr_ms;
+    }
+    if (isr_ms >= 10) {
+        ctx->diag_isr_ge10ms++;
+    }
+    if (resume_ms > ctx->diag_max_resume_ms) {
+        ctx->diag_max_resume_ms = resume_ms;
+    }
 }
 
 void SpiSyncFlush::Flush(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
@@ -48,7 +110,9 @@ void SpiSyncFlush::Flush(lv_display_t* disp, const lv_area_t* area, uint8_t* px_
 
     // 原始回调（esp_lvgl_port 的 flush）：swap_bytes/旋转/坐标端点(+1) 全部沿用
     // 官方实现，内部 esp_lcd_panel_draw_bitmap 把本块事务挂上总线（异步）
+    ctx->submit_us = esp_timer_get_time();  // 提交时刻
     ctx->orig_flush(disp, area, px_map);
+    ctx->queued_us = esp_timer_get_time();  // 命令已发完，本块 DMA 已挂上总线
 
     // v3 唯一的新增行为：等本块 DMA 真正完成才返回。此后共享 SPI 总线上不再有
     // 本屏的在途事务，另一块屏的 CASET/RASET 轮询事务不会与本屏 DMA 交错。
@@ -76,6 +140,7 @@ void SpiSyncFlush::Flush(lv_display_t* disp, const lv_area_t* area, uint8_t* px_
     const uint32_t wait_start_ms = esp_log_timestamp();
     if (xSemaphoreTake(ctx->done, pdMS_TO_TICKS(kSoftTimeoutMs)) == pdTRUE) {
         ctx->diag_flushes++;  // 本块 DMA 真正完成才算一次发送
+        RecordWait(ctx, esp_log_timestamp() - wait_start_ms);
     } else {
         ctx->diag_timeouts++;
         ESP_LOGW(TAG_SYNC, "flush wait timeout, area (%d;%d)-(%d;%d), keep waiting", area->x1,
@@ -83,16 +148,44 @@ void SpiSyncFlush::Flush(lv_display_t* disp, const lv_area_t* area, uint8_t* px_
         if (xSemaphoreTake(ctx->done, pdMS_TO_TICKS(kHardTimeoutMs - kSoftTimeoutMs)) == pdTRUE) {
             ctx->diag_late++;
             ctx->diag_flushes++;
-            ESP_LOGW(TAG_SYNC, "[%s] late flush completion after %u ms (late=%u)",
+            RecordWait(ctx, esp_log_timestamp() - wait_start_ms);
+            // 慢在哪一段直接分开报：cmd / isr 大指向发命令、DMA、中断；resume 大指向任务调度
+            const int64_t cmd_us = ctx->queued_us - ctx->submit_us;
+            const int64_t isr_us = ctx->isr_done_us - ctx->queued_us;
+            const int64_t resume_us = esp_timer_get_time() - ctx->isr_done_us;
+            ESP_LOGW(TAG_SYNC,
+                     "[%s] late flush completion after %u ms (late=%u, cmd %u + dma/isr %u + resume %u ms)",
                      ctx->name != nullptr ? ctx->name : "?",
-                     (unsigned)(esp_log_timestamp() - wait_start_ms), (unsigned)ctx->diag_late);
+                     (unsigned)(esp_log_timestamp() - wait_start_ms), (unsigned)ctx->diag_late,
+                     (unsigned)(cmd_us > 0 ? cmd_us / 1000 : 0), (unsigned)(isr_us > 0 ? isr_us / 1000 : 0),
+                     (unsigned)(resume_us > 0 ? resume_us / 1000 : 0));
         } else {
+            // 复位前抓现场，三种结果指向不同的方向：
+            //  trans_result=ESP_OK        驱动层已有完成的事务，只是完成回调没把信号量送到（回调链路）；
+            //  ESP_ERR_TIMEOUT 且 int_raw 的 trans_done 位为 1
+            //                             传输结束了但中断没被响应（中断被关 / 所在核被占）；
+            //  ESP_ERR_TIMEOUT 且 trans_done 位为 0
+            //                             传输没发完或没启动（总线 / DMA / 屏幕时序）。
+            // 寄存器原值一并打出，事后按《ESP32-S3 技术参考手册》SPI 章节逐位解读。
+            // isr_age 是距上一次完成回调过了多久：很小说明回调刚来过但没送到，很大说明这块的回调根本没来。
+            spi_transaction_t* finished = nullptr;
+            const esp_err_t trans_result = spi_device_get_trans_result(
+                (spi_device_handle_t)ctx->io, &finished, 0);
+            const int64_t isr_age_us = esp_timer_get_time() - ctx->isr_done_us;
             ESP_LOGE(TAG_SYNC,
                      "[%s] flush completion lost: no DMA done event in %u ms "
-                     "(flushes=%u timeouts=%u late=%u), restarting",
+                     "(flushes=%u timeouts=%u late=%u), restarting. scene: trans_result=%s "
+                     "trans_len=%d int_raw=0x%04x int_ena=0x%04x int_st=0x%04x cmd=0x%08x "
+                     "dma_conf=0x%08x misc=0x%08x gives=%u task_core=%d isr_age_ms=%u",
                      ctx->name != nullptr ? ctx->name : "?", (unsigned)kHardTimeoutMs,
                      (unsigned)ctx->diag_flushes, (unsigned)ctx->diag_timeouts,
-                     (unsigned)ctx->diag_late);
+                     (unsigned)ctx->diag_late, esp_err_to_name(trans_result),
+                     finished != nullptr ? (int)finished->length : -1,
+                     (unsigned)GPSPI2.dma_int_raw.val, (unsigned)GPSPI2.dma_int_ena.val,
+                     (unsigned)GPSPI2.dma_int_st.val, (unsigned)GPSPI2.cmd.val,
+                     (unsigned)GPSPI2.dma_conf.val, (unsigned)GPSPI2.misc.val,
+                     (unsigned)ctx->diag_gives, (int)xPortGetCoreID(),
+                     (unsigned)(isr_age_us > 0 ? isr_age_us / 1000 : 0));
             esp_system_abort("SpiSyncFlush: DMA completion lost");
         }
     }
@@ -102,9 +195,20 @@ void SpiSyncFlush::Flush(lv_display_t* disp, const lv_area_t* area, uint8_t* px_
     const uint32_t now_ms = esp_log_timestamp();
     if (now_ms - ctx->diag_last_ms >= kDiagPeriodMs) {
         ctx->diag_last_ms = now_ms;
-        ESP_LOGI(TAG_SYNC, "diag[%s]: flushes=%u timeouts=%u late=%u",
+        // wait_hist 依次是 <2 / 2~10 / 10~100 / 100~1000 / >1000 ms 的块数，开机以来累计。
+        // cmd_* 是“提交 → DMA 挂上总线”，isr_* 是“DMA 挂上总线 → 完成回调”，
+        // resume_* 是“完成回调 → LVGL 任务恢复”。
+        ESP_LOGI(TAG_SYNC,
+                 "diag[%s]: flushes=%u timeouts=%u late=%u max_wait_ms=%u wait_hist=%u/%u/%u/%u/%u gives=%u "
+                 "cmd_max_ms=%u cmd_ge10ms=%u isr_max_ms=%u isr_ge10ms=%u resume_max_ms=%u",
                  ctx->name != nullptr ? ctx->name : "?", (unsigned)ctx->diag_flushes,
-                 (unsigned)ctx->diag_timeouts, (unsigned)ctx->diag_late);
+                 (unsigned)ctx->diag_timeouts, (unsigned)ctx->diag_late,
+                 (unsigned)ctx->diag_max_wait_ms, (unsigned)ctx->diag_wait_hist[0],
+                 (unsigned)ctx->diag_wait_hist[1], (unsigned)ctx->diag_wait_hist[2],
+                 (unsigned)ctx->diag_wait_hist[3], (unsigned)ctx->diag_wait_hist[4],
+                 (unsigned)ctx->diag_gives, (unsigned)ctx->diag_max_cmd_ms,
+                 (unsigned)ctx->diag_cmd_ge10ms, (unsigned)ctx->diag_max_isr_ms,
+                 (unsigned)ctx->diag_isr_ge10ms, (unsigned)ctx->diag_max_resume_ms);
     }
 }
 
@@ -141,6 +245,7 @@ void SpiSyncFlush::Install(lv_display_t* disp, esp_lcd_panel_handle_t panel,
 
     ctx->disp = disp;
     ctx->panel = panel;
+    ctx->io = io;
     ctx->orig_flush = orig;
     ctx->name = (name != nullptr) ? name : kSlotNames[ctx - s_ctxs];
     ctx->diag_last_ms = esp_log_timestamp();  // 首个打点在安装 10s 后出现
@@ -171,5 +276,8 @@ void SpiSyncFlush::Install(lv_display_t* disp, esp_lcd_panel_handle_t panel,
     // 方式进行
     lv_display_set_flush_cb(disp, &SpiSyncFlush::Flush);
     ctx->installed = true;
-    ESP_LOGI(TAG_SYNC, "sync flush installed: name=%s disp=%p io=%p", ctx->name, disp, io);
+    // core 是安装时任务所在的核。总线和中断若是在同一个任务里更早初始化的，
+    // SPI2 中断也就分配在这个核上（定位测试 T3 的对照项）
+    ESP_LOGI(TAG_SYNC, "sync flush installed: name=%s disp=%p io=%p core=%d", ctx->name, disp, io,
+             (int)xPortGetCoreID());
 }
