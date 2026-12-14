@@ -85,6 +85,75 @@ def zip_bin(name: str, version: str) -> None:
     print(f"zip bin to {output_path} done")
 
 
+def zip_flash_bundle(name: str, version: Optional[str]) -> Path:
+    """Package all flashable binaries (including partition table and merged image) into build/."""
+    build_dir = Path("build")
+    flasher_args_path = build_dir / "flasher_args.json"
+    if not flasher_args_path.exists():
+        raise FileNotFoundError(f"Missing {flasher_args_path}; run idf.py build first.")
+
+    flasher_args = json.loads(flasher_args_path.read_text(encoding="utf-8"))
+    flash_files: dict[str, str] = flasher_args.get("flash_files", {})
+    ordered_files = sorted(flash_files.items(), key=lambda item: int(item[0], 16))
+
+    prefix = f"v{version}_" if version else ""
+    output_path = build_dir / f"{prefix}{name}_flash.zip"
+    if output_path.exists():
+        output_path.unlink()
+
+    chip = flasher_args.get("extra_esptool_args", {}).get("chip", "esp32s3")
+    settings = flasher_args.get("flash_settings", {})
+    flash_mode = settings.get("flash_mode", "dio")
+    flash_size = settings.get("flash_size", "16MB")
+    flash_freq = settings.get("flash_freq", "80m")
+    write_args = " ".join(flasher_args.get("write_flash_args", []))
+
+    merged_path = build_dir / "merged-binary.bin"
+    readme_lines = [
+        f"YiHeZai 完整烧录固件包 ({prefix}{name})",
+        f"芯片: {chip} | Flash 参数: mode={flash_mode}, size={flash_size}, freq={flash_freq}",
+        "",
+        "一、分立固件烧录地址（共 %d 个文件）" % len(ordered_files),
+    ]
+    for offset, rel in ordered_files:
+        readme_lines.append(f"  {offset:<10}  {rel}")
+
+    if merged_path.exists():
+        readme_lines.extend([
+            "",
+            "二、单文件整包烧录（等价于以上全部文件）",
+            "  0x0         merged-binary.bin",
+        ])
+
+    readme_lines.extend([
+        "",
+        "三、esptool 命令行烧录示例（替换 COMx 为实际串口）",
+        f"  分立烧录: esptool --chip {chip} -p COMx -b 460800 write-flash @flash_args",
+    ])
+    if merged_path.exists():
+        readme_lines.append(
+            f"  整包烧录: esptool --chip {chip} -p COMx -b 460800 write-flash {write_args} 0x0 merged-binary.bin"
+        )
+    readme_text = "\n".join(readme_lines) + "\n"
+
+    with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zipf:
+        for _, rel in ordered_files:
+            src = build_dir / rel
+            if not src.exists():
+                raise FileNotFoundError(f"Flash file listed in flasher_args.json not found: {src}")
+            zipf.write(src, arcname=rel)
+        for extra in ("flash_args", "flasher_args.json"):
+            extra_path = build_dir / extra
+            if extra_path.exists():
+                zipf.write(extra_path, arcname=extra)
+        if merged_path.exists():
+            zipf.write(merged_path, arcname="merged-binary.bin")
+        zipf.writestr("README_FLASH.txt", readme_text.encode("utf-8"))
+
+    print(f"[INFO] Packed flash bundle: {output_path} ({output_path.stat().st_size / 1024 / 1024:.2f} MB)")
+    return output_path
+
+
 def _get_manufacturer(cfg: dict) -> Optional[str]:
     """Read manufacturer from config.json"""
     m = cfg.get("manufacturer")
@@ -1012,6 +1081,9 @@ def build_board(
 
         # merge-bin
         merge_bin(preview)
+
+        # Always package full flash bundle (discrete images + partition table + merged) into build/
+        zip_flash_bundle(final_name, project_version)
 
         if create_zip:
             zip_bin(final_name, project_version)
