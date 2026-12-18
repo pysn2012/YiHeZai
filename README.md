@@ -39,7 +39,7 @@
 
 ## 易盒崽手办（60 mm 拼装版）
 
-![易盒崽手办装好的样子（效果图）](https://raw.atomgit.com/ezbox/YiHeZai/files/main/%E6%89%8B%E5%8A%9E/%E8%A3%85%E5%A5%BD%E7%9A%84%E6%A0%B7%E5%AD%90.png)
+![易盒崽手办装好的样子（效果图）](https://raw.atomgit.com/ezbox/YiHeZai/files/main/assets/yihezai-figure-60mm.png)
 
 照真机比例缩小的 60 mm 桌面摆件：6 个零件分开打印再拼起来，头能转一整圈，两只手臂能分别抬起放下，不用螺丝和工具。
 
