@@ -2,6 +2,14 @@
 
 **易盒崽 YIHEZAI** 是 [易盒子 EZBOX](https://atomgit.com/ezbox) 推出的一款履带式桌面机器人——以散件套件形式交到你手里，由你亲手拼装成型。
 
+> **非官方社区修改版（Unofficial community fork）**
+>
+> 本仓库 fork 自 [atomgit.com/ezbox/YiHeZai](https://atomgit.com/ezbox/YiHeZai)，由社区维护，与易盒子及成都奇林波科技有限公司无关联，官方技术支持不覆盖本仓库的修改。相对上游的改动逐版本列在 [MODIFICATIONS.md](./MODIFICATIONS.md)。
+>
+> 原始内容版权归原权利人所有，沿用根目录 [LICENSE](./LICENSE) 及各子目录原有许可证；“易盒崽”“YIHEZAI”“易盒子”“EZBOX”名称和标志为原权利人所有，此处仅用于说明来源。
+>
+> **在线编译**：push 到 `main` 自动编译固件；推送 `v*` 标签自动发布 GitHub Release 并附固件包。
+
 > **当前状态：开源资料正在整理中，即将逐步开放**
 >
 > 本仓库为易盒崽官方开源主仓库。相关 3D 打印结构、固件源码、硬件资料与图文装配手册正在陆续整理与完善中，将分批逐步开放，具体开放内容以正式发布为准。
