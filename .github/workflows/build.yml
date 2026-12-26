@@ -78,11 +78,14 @@ jobs:
           name: yihezai-firmware-${{ github.run_number }}
           path: firmware
 
-      # runner 自带 gh CLI，用 GITHUB_TOKEN 发布，不依赖第三方 Action
+      # runner 自带 gh CLI，用 GITHUB_TOKEN 发布，不依赖第三方 Action。
+      # GH_REPO 必须显式给出：本作业没有检出仓库，gh 无法从 git 远端推断仓库名。
       - name: Create release and attach firmware
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          ls -l firmware
           gh release create "$GITHUB_REF_NAME" firmware/* \
             --title "$GITHUB_REF_NAME" \
             --verify-tag \
