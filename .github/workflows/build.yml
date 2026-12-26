@@ -1,0 +1,90 @@
+name: Build Firmware
+
+# 易盒崽固件在线编译（ESP32-S3，ESP-IDF v6.0.2）。
+#
+#   push / PR 到 main  : 编译并上传固件产物
+#   推送 v* 标签        : 编译并创建 GitHub Release，附固件包
+#
+# 做法与上游 xiaozhi-esp32 一致：用 Espressif 官方 Docker 镜像固定 IDF 版本，
+# source export.sh 激活环境后运行仓库自带的 scripts/build.py（它会完成编译、
+# 合并整包 merge-bin、打包完整烧录包 *_flash.zip）。
+#
+# 必须使用 v6.0.2：main/idf_component.yml 的组件版本按 6.0.2 锁定，
+# 6.1.1 实测唤醒失效（启动期内部 RAM 枯竭）。
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一引用上的构建排队执行而不是并发，避免产物相互覆盖
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build yihezai (ESP32-S3 / ESP-IDF 6.0.2)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.0.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # 容器内以 root 运行，git 会拒绝操作属主不同的工作区目录
+      - name: Mark workspace as a safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build
+        working-directory: ESP32-S3
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py qlb/yihezai --name yihezai
+
+      # app 分区 0x3f0000（4,128,768 B）、assets 分区 8MB，便于在日志里直接看余量
+      - name: Report image sizes
+        working-directory: ESP32-S3
+        shell: bash
+        run: ls -l build/*.bin build/*.zip
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yihezai-firmware-${{ github.run_number }}
+          path: |
+            ESP32-S3/build/*_flash.zip
+            ESP32-S3/build/merged-binary.bin
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: yihezai-firmware-${{ github.run_number }}
+          path: firmware
+
+      # runner 自带 gh CLI，用 GITHUB_TOKEN 发布，不依赖第三方 Action
+      - name: Create release and attach firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" firmware/* \
+            --title "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --generate-notes \
+            --notes "修改说明见仓库根目录 MODIFICATIONS.md。烧录方法见固件包内的 README_FLASH.txt。"
