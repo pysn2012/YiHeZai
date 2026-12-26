@@ -141,6 +141,12 @@ void EyeGif::Start() {
     RegisterShared();
 }
 
+void EyeGif::RebaseTimeline() {
+    // 仍在播旧素材的眼不受影响：它们的 due_ 是旧时间线上的绝对时刻，而换素材的一路
+    // 在同一个持锁区里紧接着 Build + Start（due_ 置为立即到期），下一拍即按新原点定位。
+    s_timeline_t0 = lv_tick_get();
+}
+
 void EyeGif::Stop() {
     UnregisterShared();
     if (fps_timer_ != nullptr) {

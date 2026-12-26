@@ -184,42 +184,43 @@ void YiHezaiEyeDisplay::SetEmotion(const char* emotion) {
 }
 
 void YiHezaiEyeDisplay::ApplyEmotionEyes(const std::string& emotion) {
-    // 文件名即情绪名：assets 分区 emotions 打包的 <情绪>_right.rle（见
-    // main/CMakeLists.txt 的 DEFAULT_ASSETS_EXTRA_FILES）。
-    // 双眼统一使用 _right 素材：两屏显示配置相同，同素材保证像素级一致
-    //（_left 系已废弃不再读取）。
+    // 文件名即情绪名：assets 分区 emotions 打包的 .rle（见 main/CMakeLists.txt 的
+    // DEFAULT_ASSETS_EXTRA_FILES），由 tools/gen_eyes.py 生成。
+    // 主屏用 <情绪>_right.rle（机器人的右眼）；副屏优先用 <情绪>_left.rle——眼皮倾斜、
+    // 怒气记号、腮红、泪、汗这类有内外侧含义的图案左右眼不同——没有 _left 时两屏共用。
     // 未收录的情绪（robot_2/gear/cloud_off 等非 LLM 标准词）回退 neutral；
     // 连 neutral 都查不到（素材未打包或被服务器 OTA 资产覆盖）则保持当前动画。
     static const char* kFallback = "neutral";
     std::string base = emotion;
 
-    auto lookup = [&base](void*& data, size_t& size) {
-        auto& assets = Assets::GetInstance();
-        return assets.GetAssetData(base + "_right.rle", data, size);
-    };
-
+    auto& assets = Assets::GetInstance();
     void* data = nullptr;
     size_t data_size = 0;
-    if (!lookup(data, data_size)) {
+    if (!assets.GetAssetData(base + "_right.rle", data, data_size)) {
         if (base == kFallback) {
             return;  // neutral 也没有：保持现状（内置默认眼或当前情绪）
         }
         base = kFallback;
-        if (!lookup(data, data_size)) {
+        if (!assets.GetAssetData(base + "_right.rle", data, data_size)) {
             return;
         }
     }
     if (base == current_emotion_) {
         return;  // 同情绪不重建：状态机每次回 Idle 都重发 neutral，避免画布反复重分配
     }
+    void* left_data = nullptr;
+    size_t left_size = 0;
+    const bool has_left = assets.GetAssetData(base + "_left.rle", left_data, left_size);
 
     // 主屏先换，副屏随后（ApplyEyeGif 自行持锁）；两眼先后 Build 期间注册表
-    // 始终有一眼在线，公共时间线不重锚，切换前后双眼相位保持一致。
+    // 始终有一眼在线。换素材前重锚公共时间线，新动画从第 0 帧播起（否则相位是
+    // (now - t0) % 新循环长度，起点不可控）；下一拍两眼都按新原点定位，仍然同步。
     lv_obj_t* scr = lv_display_get_screen_active(display_);
+    EyeGif::RebaseTimeline();
     eye_gif_.Build(scr, data, data_size);
     eye_gif_.Start();
     if (secondary_ != nullptr) {
-        secondary_->ApplyEyeGif(data, data_size);
+        secondary_->ApplyEyeGif(has_left ? left_data : data, has_left ? left_size : data_size);
     }
     current_emotion_ = base;
     // 新 GIF 对象在通知条之上，重置顶保证系统通知可见性
@@ -227,7 +228,8 @@ void YiHezaiEyeDisplay::ApplyEmotionEyes(const std::string& emotion) {
         !lv_obj_has_flag(eye_notification_, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_move_to_index(eye_notification_, -1);
     }
-    ESP_LOGI(TAG_EYE, "eyes switched to '%s' (from '%s')", base.c_str(), emotion.c_str());
+    ESP_LOGI(TAG_EYE, "eyes switched to '%s'%s (from '%s')", base.c_str(), has_left ? "+left" : "",
+             emotion.c_str());
 }
 
 void YiHezaiEyeDisplay::ShowNotification(const char* notification, int duration_ms) {

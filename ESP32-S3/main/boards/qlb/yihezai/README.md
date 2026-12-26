@@ -23,67 +23,67 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | --- | --- |
 | `config.h` | 板级引脚/外设配置（串口、I2S、I2C、双屏 SPI、背光、调试开关） |
 | `YiHezai.cc` | 板级初始化（I2C/SPI/双屏/按键/MCP 工具/UART）与 `DECLARE_BOARD` 注册 |
-| `yihezai_eye_display.*` | 主屏（右眼）：复用 `SpiLcdDisplay` 框架，两阶段显示（见下），并把状态/提示语镜像给副屏 |
-| `secondary_display.*` | 副屏（左眼）：`lvgl_port_add_disp` 挂第二块屏，两阶段显示（见下） |
+| `yihezai_eye_display.*` | 主屏（右眼）：复用 `SpiLcdDisplay` 框架，开机即进入眼模式（见下），按情绪切换双眼动画；系统通知走眼模式通知条 |
+| `secondary_display.*` | 副屏（左眼）：`lvgl_port_add_disp` 挂第二块屏，播放左眼动画（素材由主屏转发） |
 | `eye_gif.*` | 眼睛动画播放器：PSRAM 双画布 + RLE 解码 + 行级脏刷新 |
-| `sync_flush.*` | 双屏共享 SPI2 的同步 flush 封装：接管 esp_lcd 完成回调，DMA 完成后才放行 LVGL，消除两屏总线事务交错导致的 `spi_hal_setup_trans` assert |
+| `sync_flush.h` / `sync_flush.cc` | 双屏共享 SPI2 的同步 flush 封装：接管 esp_lcd 完成回调，DMA 完成后才放行 LVGL，消除两屏总线事务交错导致的 `spi_hal_setup_trans` assert |
 | `robot_driver.*` | 舵机板 UART 驱动：AA 55 帧协议收发与状态缓存（协议见其头文件注释） |
-| `assets/*.rle` | 固件嵌入的眼睛动画（CMake `EMBED_FILES`，仅此类文件参与构建） |
-| `assets/emotions/*.rle` | 21 组情绪眼动画（42 个文件，约 1.6MB）：打进 assets 分区而非 app 分区（见下） |
-| `tools/` | 素材转换脚本 `gif_to_rgb565.py` 与源 GIF |
+| `assets/right_eye.rle` | 开机默认眼（neutral），CMake `EMBED_FILES` 嵌入 app 分区 |
+| `assets/emotions/*.rle` | 21 种情绪的眼动画（36 个文件，约 0.6MB）：打进 assets 分区而非 app 分区（见下） |
+| `tools/` | 表情生成器 `gen_eyes.py`、转换脚本 `gif_to_rgb565.py`、源 GIF 与预览图 `preview_all.png` |
 
 ## 双眼动画素材管线
 
-源 GIF 不直接进固件，由 PC 端离线预解码（省掉运行时 LZW 解码与全屏颜色转换，
-这是帧率瓶颈所在）：
+眼睛动画全部由 `tools/gen_eyes.py` 参数化生成：按眼皮开合、倾斜、视线、瞳孔形状和
+配件（怒气记号、泪、汗、腮红、Z、爱心）逐帧渲染单眼画面，导出 GIF，再调用
+`gif_to_rgb565.py` 转成固件直读的 `.rle`。源 GIF 不直接进固件，由 PC 端离线预解码
+（省掉运行时 LZW 解码与全屏颜色转换，这是帧率瓶颈所在）。依赖 Pillow。
 
 ```sh
-python tools/gif_to_rgb565.py tools/left_eye_blink.gif  assets/left_eye.rle
-python tools/gif_to_rgb565.py tools/right_eye_look.gif  assets/right_eye.rle
+python tools/gen_eyes.py              # 重新生成全部素材：GIF 写到 tools/，.rle 写到 assets/
+python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画面的预览图
 ```
+
+- 命名沿用厂商约定，按机器人自身的左右：`<情绪>_right.rle` 是主屏（机器人的右眼）
+  素材，内侧在画面右侧；左右眼画面不同的情绪（眼皮倾斜、腮红、泪、汗等有内外侧含义）
+  另有 `<情绪>_left.rle`，由生成器比较两眼画面后自动决定是否输出。
+- 两只眼分别渲染而不是整图翻转：有内外侧含义的量镜像，视线、星光和高光位置两眼一致。
+- REYE 是 RGB565 游程编码，体积只取决于色块边缘数：素材全部是平涂色块加抗锯齿，
+  内容相同的帧共用一份数据，21 种情绪合计约 0.6MB。
+- `assets/right_eye.rle`（开机默认眼）就是 neutral 的主屏素材，由同一次生成写出。
 
 `.rle` 文件格式与转换细节见 `tools/gif_to_rgb565.py` 文件头注释。
 
 ### 情绪眼动画（assets 分区）
 
-待命后的情绪动画不走 `EMBED_FILES`——42 个文件（21 组左右眼）约 1.6MB，app 分区放不下
-（构建后仅剩 ~800KB），改打包进 **assets 分区**（8MB，原用 3.6MB）：
-
-```sh
-# 批量转换 tools/ 下的情绪 GIF（<情绪>_left.gif / <情绪>_right.gif）
-for f in tools/*_left.gif tools/*_right.gif; do
-    python tools/gif_to_rgb565.py "$f" "assets/emotions/$(basename "$f" .gif).rle"
-done
-```
+情绪动画不走 `EMBED_FILES`，打进 **assets 分区**（8MB）：
 
 - 接入点：`main/CMakeLists.txt` yihezai 板分支的 `DEFAULT_ASSETS_EXTRA_FILES`，
   经 `build_default_assets.py --extra_files` 打进 `generated_assets.bin` 随固件烧录。
 - 运行时：`YiHezaiEyeDisplay::ApplyEmotionEyes` 用 `Assets::GetAssetData` 按文件名
-  （`<情绪>_right.rle` / `_left.rle`）取 mmap flash 指针喂给 `EyeGif::Build`，
-  左右眼各自独立实例、共用时间线保持同步。
+  取 mmap flash 指针喂给 `EyeGif::Build`：主屏用 `<情绪>_right.rle`，副屏优先用
+  `<情绪>_left.rle`，没有则与主屏共用。左右眼各自独立实例、共用时间线保持同步；
+  切换前调 `EyeGif::RebaseTimeline()`，新动画从第 0 帧播起。
 - 文件名即情绪名（与小智服务器 LLM 的标准情绪词表一致：happy/laughing/angry/
-  thinking 等 21 个）。**新增情绪只需丢一对 GIF 进 `tools/` 转换**，无需改代码。
+  thinking 等 21 个）。新增或调整表情：改 `gen_eyes.py` 里的情绪定义后重新生成，无需改代码。
 - 回退策略：未收录的情绪（`robot_2`/`gear`/`cloud_off` 等本地词）回退 `neutral`；
   情绪素材整体缺失（未打包、或被服务器 OTA 资产更新覆盖掉 assets 分区）时保持
   当前动画不变，内置默认眼仍可正常播放（`EMBED_FILES` 与 assets 分区互为兜底）。
 
-## 两阶段显示（启动期小智原生 UI → 待命后双目 GIF）
+## 开机即眼（眼模式）
 
-启动/配网/激活期间双眼**不显示**眼睛 GIF，改为小智原生 UI，保证配网提示
-（热点+网址）、激活提示、OTA 进度对用户可见：
+双眼从上电起就是眼睛动画，没有小智原生 UI 阶段（原"首次待命才切眼"的两阶段设计
+已废弃）：
 
-1. **阶段一（开机 → 首次待命）**：主屏保留完整小智 chrome（状态栏/字幕/表情，
-   与上游行为一致）；副屏镜像主屏的状态文本与提示语（顶部/底部两个 label，
-   主屏 `SetStatus`/`SetChatMessage` 转发推送）。
-2. **阶段二（首次进入待命，永久）**：主屏 `SetStatus` 首次收到 `"待命"`
-   （= 状态机进入 Idle、开启唤醒词检测，与 `EnableWakeWordDetection(true)` 同刻）
-   时一次性闩锁切换——隐藏全部 chrome、双眼铺眼睛动画，并带动副屏同步切换。
-   此后 `SetStatus`/`SetChatMessage`/`ShowNotification` 一律吞掉，`SetEmotion`
-   按情绪切换双眼动画（见「情绪眼动画」）；断网/告警不回退 UI（错误信息看串口日志）。
-
-边界行为：激活彻底失败（检查新版本重试耗尽）不进待命，设备停留在阶段一，
-错误信息持续可见。信号依据：全固件仅状态机 Idle 分支与 `DismissAlert` 两处
-发 `STANDBY`，后者也要求已处于 Idle。
+1. **进入**：主屏 `SetupUI` 先构建完整小智 chrome（保证框架对象有效），随即隐藏全部
+   chrome、一次性闩锁进入眼模式，并带动副屏一起铺上开机默认眼。
+2. **之后** `SetStatus`/`SetChatMessage`/`ShowNotification` 不再显示普通状态字与对话
+   字幕（串口日志可查），`SetEmotion` 按情绪切换双眼动画（见「情绪眼动画」）；
+   断网/告警不回退到 UI。
+3. **必须人看的系统信息**（激活码、配网热点+网址、OTA 进度）走眼模式通知条
+   （`eye_notification_`，挂在 screen 顶层的独立 label，不依赖被隐藏的状态栏）：
+   `Application::Alert` 经 `ShowNotification` 显示，按调用方时长显示后自动隐藏，
+   回到待命时清除。
 
 ## 双屏刷新架构（降低丢回调的调度设计）
 
@@ -99,9 +99,10 @@ done
    类内静态注册表，共用一个 20ms `lv_timer`（帧间隔下限 80ms，见 config.h
    `EYE_GIF_MIN_FRAME_INTERVAL_MS`，即帧率上限约 12.5fps，削减解码/刷屏开销），
    同一轮 handler 内依次推进，
-   消除双眼 timer 相位错开。帧推进按绝对到期时刻 `due_` 判断：回调迟到时
-   按素材延时表有界追帧（单次最多 4 帧，超限重锚定），RLE 帧随机访问故只
-   解码最终目标帧——迟到表现为跳帧而非慢动作，动画时序始终准确。
+   消除双眼 timer 相位错开。帧推进按公共时间线：全部实例共用一个原点
+   （`s_timeline_t0`），每轮用墙钟对时间线取模直接定位目标帧，两眼同一墙钟必得
+   同一相位；RLE 帧随机访问，只解码最终目标帧——回调迟到表现为跳帧而非慢动作，
+   动画时序始终准确。
 3. **UART 接收任务降压**（`robot_driver.cc`）：优先级 10→5（低于语音链路）、
    钉核 0（与 WiFi 同核，避开 LVGL 所在核 1），周期状态帧日志降为 LOGD，
    消除周期性抢占抖动源。

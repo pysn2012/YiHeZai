@@ -68,16 +68,15 @@ if(CONFIG_BOARD_TYPE_YIHEZAI)
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_128)
-    # 双眼动画（240x240）：tools/gif_to_rgb565.py 预解码的 RGB565 RLE 文件，
-    # EMBED_FILES 嵌入 flash，符号 _binary_<name>_rle_start/end（仅 ~150KB）。
-    # 双眼统一 right 素材（left_eye.rle 已废弃不再嵌入）
+    # 开机默认眼（240x240）：tools/gen_eyes.py 生成、gif_to_rgb565.py 预解码的 RGB565
+    # RLE 文件（neutral，约 37KB），EMBED_FILES 嵌入 flash，符号
+    # _binary_<name>_rle_start/end。只嵌这一个，情绪素材走 assets 分区（见下）。
     set(BOARD_EMBED_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/boards/qlb/yihezai/assets/right_eye.rle")
-    # 21 组情绪眼动画（<情绪>_right.rle，~1.7MB）：app 分区放不下，打进
-    # assets 分区（build_default_assets.py --extra_files），运行时经
-    # Assets::GetAssetData 按文件名取 mmap flash 指针喂给 EyeGif::Build。
-    # 文件名即情绪名（如 angry_right.rle），新增情绪只需往该目录丢文件
-    #（_left 系已废弃，双眼统一喂 _right 素材保证图案一致）。
+    # 21 种情绪的眼动画（<情绪>_right.rle 必有，左右眼不同的情绪另有 _left.rle，
+    # 共 36 个文件约 0.6MB）：打进 assets 分区（build_default_assets.py --extra_files），
+    # 运行时经 Assets::GetAssetData 按文件名取 mmap flash 指针喂给 EyeGif::Build。
+    # 文件名即情绪名（如 angry_right.rle），全部由 tools/gen_eyes.py 重新生成。
     set(DEFAULT_ASSETS_EXTRA_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/boards/qlb/yihezai/assets/emotions")
 endif()

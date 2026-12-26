@@ -14,9 +14,9 @@ static const char* TAG_SEC = "SecondaryDisplay";
 // 个别提示语缺字会显示空白——主屏完整 UI 兜底，副屏尽力镜像。
 LV_FONT_DECLARE(font_noto_sans_basic_20_4);
 
-// CMake EMBED_FILES 嵌入的眼动画（tools/gif_to_rgb565.py 预解码的 RGB565 RLE）。
-// 双眼统一使用 right 素材：两屏显示配置（invert/swap/mirror）完全相同，
-// 同一素材保证像素级一致的图案（left 系素材已废弃）
+// CMake EMBED_FILES 嵌入的开机默认眼（tools/gen_eyes.py 生成、gif_to_rgb565.py 预解码的
+// RGB565 RLE，内容是 neutral 的右眼素材，开机时两屏共用）。
+// 情绪切换后副屏优先换 <情绪>_left.rle，见 YiHezaiEyeDisplay::ApplyEmotionEyes。
 extern const char right_eye_rle_start[] asm("_binary_right_eye_rle_start");
 extern const char right_eye_rle_end[] asm("_binary_right_eye_rle_end");
 

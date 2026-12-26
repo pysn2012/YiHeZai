@@ -22,8 +22,8 @@
  *    LVGL 任务）。
  *  - lv_display_create 会把默认 display 改成本屏，构造与 SetupUI 内都做了
  *    save/restore，保证 Application 的 lv_screen_active() 仍命中主屏。
- *  - 副屏不接入 Application 框架，作为板子私有成员持有；两阶段显示：
- *    阶段一镜像主屏的状态/提示语（主屏转发），首次进入待命时切阶段二常驻左眼 GIF。
+ *  - 副屏不接入 Application 框架，作为板子私有成员持有；开机即眼（方案 A）：SetupUI
+ *    直接铺左眼动画，情绪切换时由主屏转发素材（ApplyEyeGif）；Mirror* 接口保留但不再使用。
  */
 class SecondaryDisplay : public LvglDisplay {
 public:

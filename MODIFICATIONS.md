@@ -22,3 +22,22 @@
 | `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.0` 改为 `2.4.101` |
 | `README.md` | 顶部新增“非官方社区修改版”声明和在线编译说明，其余内容未动 |
 | `MODIFICATIONS.md` | 新增本文件 |
+
+## v0.2（2026-12-26）
+
+固件版本 `2.4.102`。眼睛表情整体重做，并支持左右眼显示不同画面。机器人控制、音频、
+MCP 工具、网络与 OTA 逻辑均未改动。
+
+| 文件 | 改动 |
+| --- | --- |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/gen_eyes.py` | 新增。参数化表情生成器（依赖 Pillow）：按眼皮、视线、瞳孔形状和配件逐帧渲染 21 种情绪，易橙虹膜，导出 GIF 并调用 `gif_to_rgb565.py` 生成 `.rle`。上游的美术 GIF 不再使用 |
+| `ESP32-S3/main/boards/qlb/yihezai/assets/emotions/*.rle` | 上游 42 个情绪素材全部替换为生成器输出：21 个 `<情绪>_right.rle` + 15 个 `<情绪>_left.rle`，共 610,880 字节（上游 1,676,760 字节） |
+| `ESP32-S3/main/boards/qlb/yihezai/assets/right_eye.rle` | 开机默认眼改为 neutral 的主屏素材，37,416 字节（上游 154,436 字节） |
+| `ESP32-S3/main/boards/qlb/yihezai/assets/left_eye.rle` | 删除（上游代码已不引用，也未打包） |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/*.gif` | 源 GIF 全部替换为生成器输出；删除 `left_eye_blink.gif`、`right_eye_look.gif` 和不再有左眼素材的情绪对应的 `<情绪>_left.gif` |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/preview_all.png` | 替换为新表情总览图 |
+| `ESP32-S3/main/boards/qlb/yihezai/yihezai_eye_display.cc` | `ApplyEmotionEyes`：副屏优先加载 `<情绪>_left.rle`，没有时才与主屏共用 `_right`（上游两屏固定共用 `_right`）；切换前调用 `EyeGif::RebaseTimeline()` |
+| `ESP32-S3/main/boards/qlb/yihezai/eye_gif.h`、`eye_gif.cc` | 新增 `EyeGif::RebaseTimeline()`：情绪切换时把公共时间线原点移到当前时刻，新动画从第 0 帧播起（上游会落在随循环长度而变的相位上） |
+| `ESP32-S3/main/boards/qlb/yihezai/secondary_display.h`、`secondary_display.cc`、`ESP32-S3/main/CMakeLists.txt` | 只更新了素材来源的注释，代码和构建逻辑未变 |
+| `ESP32-S3/main/boards/qlb/yihezai/README.md` | 更新过时描述：素材管线、情绪素材、眼模式（原“两阶段显示”一节）、共享时间线调度 |
+| `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.101` 改为 `2.4.102` |
