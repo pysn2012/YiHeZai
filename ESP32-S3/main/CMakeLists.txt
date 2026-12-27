@@ -73,10 +73,11 @@ if(CONFIG_BOARD_TYPE_YIHEZAI)
     # _binary_<name>_rle_start/end。只嵌这一个，情绪素材走 assets 分区（见下）。
     set(BOARD_EMBED_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/boards/qlb/yihezai/assets/right_eye.rle")
-    # 21 种情绪的眼动画（<情绪>_right.rle 必有，左右眼不同的情绪另有 _left.rle，
-    # 共 36 个文件约 0.6MB）：打进 assets 分区（build_default_assets.py --extra_files），
-    # 运行时经 Assets::GetAssetData 按文件名取 mmap flash 指针喂给 EyeGif::Build。
-    # 文件名即情绪名（如 angry_right.rle），全部由 tools/gen_eyes.py 重新生成。
+    # 21 种情绪 + 3 个状态表情（聆听中、看向左/右）的眼动画（<名字>_right.rle 必有，
+    # 左右眼画面不同的另有 _left.rle，共 39 个文件约 0.63MB）：打进 assets 分区
+    # （build_default_assets.py --extra_files），运行时经 Assets::GetAssetData 按文件名取
+    # mmap flash 指针喂给 EyeGif::Build。文件名即表情名（如 angry_right.rle），全部由
+    # tools/gen_eyes.py 重新生成。
     set(DEFAULT_ASSETS_EXTRA_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/boards/qlb/yihezai/assets/emotions")
 endif()

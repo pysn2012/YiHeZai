@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""易盒崽眼睛表情生成器：渲染 21 种情绪的双眼动画，并转换成固件播放器用的 REYE 素材。
+"""易盒崽眼睛表情生成器：渲染 21 种情绪和 3 个状态联动表情的双眼动画，并转换成固件播放器用的 REYE 素材。
 
 用法（在 ESP32-S3/main/boards/qlb/yihezai/tools 目录下）：
   python gen_eyes.py                 # 重新生成全部素材：GIF 源文件写到本目录，.rle 写到 ../assets
@@ -11,14 +11,16 @@
 免得改了情绪表之后旧素材还留在目录里被打进固件。
 
 产物与命名（固件按文件名查找素材，见 yihezai_eye_display.cc 的 ApplyEmotionEyes）：
-  <情绪>_right.rle   主屏必用（厂商注释里的"右眼"），也是预览图里观众视角右边的那只眼
-  <情绪>_left.rle    副屏（"左眼"）；仅"两眼画面不同"的情绪才有，没有时副屏用 _right
+  <情绪>_right.rle   主屏必用，也是预览图里观众视角右边的那只眼
+  <情绪>_left.rle    副屏；仅"两眼画面不同"的情绪才有，没有时副屏用 _right
   right_eye.rle      开机默认眼（neutral），嵌在 app 里，由 CMake 的 EMBED_FILES 引用
+  状态联动表情（listening 聆听中、look_left / look_right 看向机器人自己的左/右侧）同上命名，
+  两眼画面相同，只有 _right
 
-左右约定（v0.3 按真机实测修正）：主屏（加载 _right 素材）上，画面的左侧朝向另一只眼，
+左右约定（v0.4 按真机实测修正）：主屏（加载 _right 素材）上，画面的左侧朝向另一只眼，
 外侧在画面右侧；副屏（_left）相反。也就是站在机器人正前方看，_right 是右边那只眼、
 _left 是左边那只眼，与厂商对屏幕的叫法一致。注意这不是机器人自身的左右。
-v0.2 曾按"主屏是机器人的右眼、内侧在画面右侧"去画，结果两眼的内外侧整体画反：
+v0.2、v0.3 曾按"主屏是机器人的右眼、内侧在画面右侧"去画，结果两眼的内外侧整体画反：
 斗鸡眼变成往外看，困的 Z 出现在两眼之间。
 
 原理与约束：
@@ -33,7 +35,8 @@ v0.2 曾按"主屏是机器人的右眼、内侧在画面右侧"去画，结果�
     高光位置也不镜像。
   - 素材名最长 31 字节（固件的资产表字段宽度），情绪名不要超过 20 个字符。
   - 情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里（YiHezai.cc 的
-    kExpressionHelp），增删或改名情绪时要同步修改那里。
+    kExpressionHelp），增删或改名情绪时要同步修改那里；状态联动表情的名字则要与固件的
+    eye_expression.h 保持一致。
 """
 
 import argparse
@@ -515,6 +518,32 @@ def _winking():
     return _hold((open_eye, open_eye), 10) + wink + _hold((open_eye, open_eye), 10) + wink
 
 
+# ---------------------------------------------------------------- 状态联动表情
+
+# 不是情绪词：固件按对话状态和动作自动切换（见 eye_expression.h），素材命名与情绪相同，
+# 但不进 self.eyes.set_expression 的清单。
+
+
+def _listening():
+    """聆听中：睁大眼睛专注地看着对方，不乱看，每 2.6 秒眨一次眼。"""
+    attentive = Pose(open=1.0, pupil_scale=1.08, iris_scale=1.03, gaze_y=-0.06)
+    return _hold(attentive, 24) + _blink(attentive) + _hold(attentive, 5)
+
+
+def _look(gaze):
+    """看向一侧：视线大幅偏过去并停住。单帧静态。"""
+    return _hold(Pose(open=0.96, gaze_x=gaze), 1)
+
+
+# 方向按机器人自身的左右，与 basic_control 的 turn_left / turn_right 一致：
+# 机器人的左侧 = 观众视角的右侧 = 画面右侧，所以 look_left 的 gaze_x 为正。
+STATE_EXPRESSIONS = [
+    Expression("listening", _listening()),
+    Expression("look_left", _look(0.8)),
+    Expression("look_right", _look(-0.8)),
+]
+
+
 # 情绪名与小智服务端下发的情绪词一致；顺序沿用旧版 preview_all.png
 EXPRESSIONS = [
     Expression("angry", _angry()),
@@ -698,7 +727,7 @@ def main() -> int:
     aa = not args.no_aa
 
     rows, rendered, keep = [], {}, set()
-    for expr in EXPRESSIONS:
+    for expr in EXPRESSIONS + STATE_EXPRESSIONS:
         assert len(expr.name) <= 20, f"情绪名过长：{expr.name}"
         frames, needs_left = render_expression(expr, aa=aa)
         rendered[expr.name] = frames

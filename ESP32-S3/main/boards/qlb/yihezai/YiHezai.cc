@@ -207,6 +207,11 @@ private:
                 bool ok = robot_send_command(action.c_str());
                 ESP_LOGI(TAG, "action = %s, send %s", action.c_str(), ok ? "ok" : "failed");
                 if (ok) {
+                    // 眼神跟随：转向时看向要转的那一侧，停止或前进后退时回正
+                    const int gaze = action == "turn_left"   ? eye_expression::kGazeLeft
+                                     : action == "turn_right" ? eye_expression::kGazeRight
+                                                              : eye_expression::kGazeNone;
+                    display_->SetMotionGaze(gaze);
                     return "机器人已执行动作：" + action;
                 } else {
                     return "无法识别的动作：" + action +

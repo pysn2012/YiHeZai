@@ -10,10 +10,25 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
 static const char* TAG_EYE = "YiHezaiEye";
+
+// 小智状态字 -> 对话状态：只认"连接中"和"聆听中"两个词，其余一律算 kOther
+static eye_expression::Status ParseStatus(const char* status) {
+    if (status == nullptr) {
+        return eye_expression::Status::kOther;
+    }
+    if (strcmp(status, Lang::Strings::CONNECTING) == 0) {
+        return eye_expression::Status::kConnecting;
+    }
+    if (strcmp(status, Lang::Strings::LISTENING) == 0) {
+        return eye_expression::Status::kListening;
+    }
+    return eye_expression::Status::kOther;
+}
 
 // CMake EMBED_FILES 嵌入的右眼动画（tools/gif_to_rgb565.py 预解码的 RGB565 RLE）
 extern const char right_eye_rle_start[] asm("_binary_right_eye_rle_start");
@@ -107,27 +122,21 @@ void YiHezaiEyeDisplay::EnterEyeMode() {
         };
         ESP_ERROR_CHECK(esp_timer_create(&notif_timer_args, &eye_notif_timer_));
 
-        // 临时表情到时清除：回到当前情绪。回调在 esp_timer 任务里，同样自行持锁。
-        esp_timer_create_args_t override_timer_args = {
+        // 临时表情 / 眼神跟随到时清除：回到此刻该显示的表情。回调在 esp_timer 任务里，
+        // 同样自行持锁。
+        esp_timer_create_args_t expiry_timer_args = {
             .callback =
                 [](void* arg) {
                     auto* self = static_cast<YiHezaiEyeDisplay*>(arg);
                     DisplayLockGuard lock(self);
-                    // 定时器到点后、拿到锁之前，可能已被新的临时表情重新计时：以截止时刻为准
-                    if (esp_timer_get_time() < self->override_deadline_us_) {
-                        return;
-                    }
-                    ESP_LOGI(TAG_EYE, "expression override '%s' ended",
-                             self->expression_state_.override_expression.c_str());
-                    self->expression_state_.override_expression.clear();
-                    self->RefreshEyes();
+                    self->ExpireDueExpressions();
                 },
             .arg = this,
             .dispatch_method = ESP_TIMER_TASK,
-            .name = "eye_override",
+            .name = "eye_expiry",
             .skip_unhandled_events = true,
         };
-        ESP_ERROR_CHECK(esp_timer_create(&override_timer_args, &override_timer_));
+        ESP_ERROR_CHECK(esp_timer_create(&expiry_timer_args, &expiry_timer_));
     }
 
     // 副屏同步切左眼（副屏 EnterEyeMode 自行持锁，与本屏共用全局递归锁）
@@ -167,7 +176,16 @@ void YiHezaiEyeDisplay::SetStatus(const char* status) {
         if (status != nullptr && strcmp(status, Lang::Strings::STANDBY) == 0) {
             HideEyeNotification();
         }
-        return;  // 眼模式：状态字（聆听中/说话中/时钟等）不上屏
+        // 眼模式：状态字（聆听中/说话中/时钟等）不上屏，只拿"连接中/聆听中"联动表情
+        DisplayLockGuard lock(this);
+        expression_state_.status = ParseStatus(status);
+        if (eye_expression::WantsWakeAck(expression_state_)) {
+            // 唤醒应答：借临时表情通道愣一下（surprised 素材缺失时下面的 RefreshEyes 照常处理）
+            ESP_LOGI(TAG_EYE, "wake ack");
+            SetOverrideLocked(eye_expression::kWakeAck, eye_expression::kWakeAckMs);
+        }
+        RefreshEyes();
+        return;
     }
     if (secondary_ != nullptr) {
         secondary_->MirrorStatus(status ? status : "");  // 副屏镜像状态文本
@@ -217,6 +235,15 @@ bool YiHezaiEyeDisplay::SetExpressionOverride(const std::string& expression, int
         return false;  // 还没进入眼模式（工具此时也不可能被调用到）
     }
     DisplayLockGuard lock(this);
+    if (!SetOverrideLocked(expression, duration_ms)) {
+        return false;
+    }
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "expression override '%s' for %d ms", expression.c_str(), duration_ms);
+    return true;
+}
+
+bool YiHezaiEyeDisplay::SetOverrideLocked(const std::string& expression, int duration_ms) {
     // 只接受 assets 分区里已有素材的表情名，拼错的请求不改画面，由调用方提示可用表情
     void* data = nullptr;
     size_t size = 0;
@@ -227,15 +254,65 @@ bool YiHezaiEyeDisplay::SetExpressionOverride(const std::string& expression, int
     override_deadline_us_ =
         duration_ms > 0 ? esp_timer_get_time() + static_cast<int64_t>(duration_ms) * 1000
                         : (std::numeric_limits<int64_t>::max)();
-    if (override_timer_ != nullptr) {
-        esp_timer_stop(override_timer_);  // 重新计时；尚未启动时返回错误码，忽略
-        if (duration_ms > 0) {
-            esp_timer_start_once(override_timer_, static_cast<uint64_t>(duration_ms) * 1000);
-        }
-    }
-    RefreshEyes();
-    ESP_LOGI(TAG_EYE, "expression override '%s' for %d ms", expression.c_str(), duration_ms);
+    ScheduleExpiry();
     return true;
+}
+
+void YiHezaiEyeDisplay::SetMotionGaze(int direction) {
+    if (!eye_mode_) {
+        return;
+    }
+    DisplayLockGuard lock(this);
+    expression_state_.gaze = direction < 0 ? eye_expression::kGazeLeft
+                           : direction > 0 ? eye_expression::kGazeRight
+                                           : eye_expression::kGazeNone;
+    gaze_deadline_us_ = expression_state_.gaze == eye_expression::kGazeNone
+                            ? 0
+                            : esp_timer_get_time() +
+                                  static_cast<int64_t>(eye_expression::kGazeHoldMs) * 1000;
+    ScheduleExpiry();
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "motion gaze %d", expression_state_.gaze);
+}
+
+void YiHezaiEyeDisplay::ScheduleExpiry() {
+    if (expiry_timer_ == nullptr) {
+        return;
+    }
+    // 取最早的截止时刻排一次性定时器；没有生效中的（或永不到期）就只停不排
+    int64_t next = (std::numeric_limits<int64_t>::max)();
+    if (!expression_state_.override_expression.empty()) {
+        next = std::min(next, override_deadline_us_);
+    }
+    if (expression_state_.gaze != eye_expression::kGazeNone) {
+        next = std::min(next, gaze_deadline_us_);
+    }
+    esp_timer_stop(expiry_timer_);  // 重新计时；尚未启动时返回错误码，忽略
+    if (next != (std::numeric_limits<int64_t>::max)()) {
+        const int64_t remaining_us = std::max<int64_t>(0, next - esp_timer_get_time());
+        esp_timer_start_once(expiry_timer_, static_cast<uint64_t>(remaining_us));
+    }
+}
+
+void YiHezaiEyeDisplay::ExpireDueExpressions() {
+    // 定时器到点后、拿到锁之前，可能已被新的表情或眼神重新计时：以截止时刻为准，只清到期的
+    const int64_t now = esp_timer_get_time();
+    bool changed = false;
+    if (!expression_state_.override_expression.empty() && now >= override_deadline_us_) {
+        ESP_LOGI(TAG_EYE, "expression override '%s' ended",
+                 expression_state_.override_expression.c_str());
+        expression_state_.override_expression.clear();
+        changed = true;
+    }
+    if (expression_state_.gaze != eye_expression::kGazeNone && now >= gaze_deadline_us_) {
+        ESP_LOGI(TAG_EYE, "motion gaze ended");
+        expression_state_.gaze = eye_expression::kGazeNone;
+        changed = true;
+    }
+    if (changed) {
+        RefreshEyes();
+    }
+    ScheduleExpiry();  // 没到期的（或这次清除后另一个还在生效的）接着等
 }
 
 void YiHezaiEyeDisplay::ApplyEmotionEyes(const std::string& emotion) {

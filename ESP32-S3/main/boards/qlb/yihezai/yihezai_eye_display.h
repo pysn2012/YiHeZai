@@ -12,7 +12,7 @@
 class SecondaryDisplay;  // 前向声明，实现里 include
 
 /**
- * 主屏（右眼）：继承 SpiLcdDisplay 复用小智显示框架（panel/锁/主题/事件）。
+ * 主屏（观众视角右眼）：继承 SpiLcdDisplay 复用小智显示框架（panel/锁/主题/事件）。
  *
  * 开机即眼（2026-11-23 方案 A）：SetupUI 构建完整小智 chrome（保证框架对象有效）
  * 后立即闩锁进入眼模式——双眼从上电起就是眼睛动画，不再有 ~40s 白底文字期
@@ -24,9 +24,11 @@ class SecondaryDisplay;  // 前向声明，实现里 include
  *   - ShowNotification → 按调用方时长显示后自动隐藏
  *   - SetChatMessage(role="system")（Application::Alert 的消息通道）→ 持久显示
  *   - SetStatus("待命")（DismissAlert）或任一对话消息到达 → 清除
- * 普通状态字（聆听中/说话中）与对话字幕不上屏；SetEmotion 按情绪词切双眼 GIF。
- * 临时表情（SetExpressionOverride，MCP 工具 self.eyes.set_expression 用）优先于下发
- * 的情绪，到时自动恢复；该显示哪个表情由 eye_expression.h 决定。
+ * 普通状态字（聆听中/说话中）与对话字幕不上屏，但"连接中/聆听中"会联动表情（唤醒应答、
+ * 聆听中）；SetEmotion 按情绪词切双眼 GIF。
+ * 临时表情（SetExpressionOverride，MCP 工具 self.eyes.set_expression 用）和眼神跟随
+ * （SetMotionGaze，basic_control 转向用）都有时限，到时自动回到此刻该显示的表情；
+ * 该显示哪个表情由 eye_expression.h 决定。
  */
 class YiHezaiEyeDisplay : public SpiLcdDisplay {
 public:
@@ -54,12 +56,24 @@ public:
     // 否则返回 false 且不改变显示。
     bool SetExpressionOverride(const std::string& expression, int duration_ms);
 
+    // 眼神跟随（主线程调用，basic_control 回调用）：direction 取 eye_expression 的
+    // kGazeLeft / kGazeRight，机器人转向时看向要转的那一侧；0（停止、前进后退）立即回正。
+    // 转向后没有后续命令时，保持 eye_expression::kGazeHoldMs 毫秒自动回正。
+    void SetMotionGaze(int direction);
+
 private:
     // 隐藏 chrome、铺底色、启动右眼 GIF、建眼模式通知条，并带动副屏同步切换
     void EnterEyeMode();
 
     // 按 expression_state_ 算出该显示的表情并应用（需已持锁）
     void RefreshEyes();
+
+    // 设置临时表情并开始计时（需已持锁）：素材不存在时返回 false 且不改变显示
+    bool SetOverrideLocked(const std::string& expression, int duration_ms);
+
+    // 临时表情和眼神各有截止时刻：取最早的排一次性定时器（需已持锁）
+    void ScheduleExpiry();
+    void ExpireDueExpressions();  // 到期定时器的回调里调用，自行持锁
 
     // 情绪 -> 双眼动画切换（需已持锁）：按文件名查 assets 分区的
     // emotions/<情绪>_right|_left.rle，未收录情绪回退 neutral，查不到则保持现状
@@ -73,11 +87,12 @@ private:
     SecondaryDisplay* secondary_ = nullptr;
     bool eye_mode_ = false;  // 一次性闩锁：进入眼睛模式后不再回退
     std::string current_emotion_;  // 当前播放的情绪（去重，避免重复重建画布）
-    eye_expression::State expression_state_;  // 下发的情绪 + 临时表情；仅持锁访问
+    eye_expression::State expression_state_;  // 下发的情绪、临时表情、状态、眼神；仅持锁访问
     int64_t override_deadline_us_ = 0;        // 临时表情的截止时刻（esp_timer 时间）；仅持锁访问
+    int64_t gaze_deadline_us_ = 0;            // 眼神跟随的截止时刻（esp_timer 时间）；仅持锁访问
     lv_obj_t* eye_notification_ = nullptr;      // 挂 screen 的独立通知条
     esp_timer_handle_t eye_notif_timer_ = nullptr;  // 通知自动隐藏定时器
-    esp_timer_handle_t override_timer_ = nullptr;   // 临时表情到时清除的定时器
+    esp_timer_handle_t expiry_timer_ = nullptr;     // 临时表情/眼神到时清除的定时器
 };
 
 #endif  // YIHEZAI_EYE_DISPLAY_H

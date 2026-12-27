@@ -10,7 +10,7 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 
 | 工具 | 说明 |
 | --- | --- |
-| `self.robot.basic_control` | 控制底盘持续动作：`forward` / `backward` / `turn_left` / `turn_right` / `stop` |
+| `self.robot.basic_control` | 控制底盘持续动作：`forward` / `backward` / `turn_left` / `turn_right` / `stop`；转向时眼睛看向要转的那一侧（见「表情怎么被触发」） |
 | `self.robot.get_message` | 按需回读从机状态（`status` / `error` / `voltage` / `temperature` / `servo` / `speed` / `battery`，`all` 取全部） |
 | `self.eyes.set_expression` | 让眼睛显示指定表情。`expression` 为 21 个情绪名之一（neutral / happy / laughing / sad / angry / crying / surprised / shocked / thinking / confused / embarrassed / kissy / loving / winking / silly / funny / cool / confident / relaxed / sleepy / delicious），`duration_ms` 为保持的毫秒数（默认 5000，范围 500–60000），到时自动恢复（见「表情怎么被触发」） |
 | `self.display.revive` | 单眼或双眼变黑时重发面板初始化序列并整屏重绘，无需重启设备 |
@@ -27,11 +27,11 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | `yihezai_eye_display.*` | 主屏（观众视角右眼）：复用 `SpiLcdDisplay` 框架，开机即进入眼模式（见下），按情绪切换双眼动画；系统通知走眼模式通知条 |
 | `secondary_display.*` | 副屏（观众视角左眼）：`lvgl_port_add_disp` 挂第二块屏，播放左眼动画（素材由主屏转发） |
 | `eye_gif.*` | 眼睛动画播放器：PSRAM 双画布 + RLE 解码 + 行级脏刷新 |
-| `eye_expression.h` | 表情选择：根据下发的情绪和临时表情决定该显示哪个表情（纯逻辑，可在主机上单元测试） |
+| `eye_expression.h` | 表情选择：根据下发的情绪、临时表情、对话状态和转向眼神决定该显示哪个表情（纯逻辑，可在主机上单元测试） |
 | `sync_flush.h` / `sync_flush.cc` | 双屏共享 SPI2 的同步 flush 封装：接管 esp_lcd 完成回调，DMA 完成后才放行 LVGL，消除两屏总线事务交错导致的 `spi_hal_setup_trans` assert |
 | `robot_driver.*` | 舵机板 UART 驱动：AA 55 帧协议收发与状态缓存（协议见其头文件注释） |
 | `assets/right_eye.rle` | 开机默认眼（neutral），CMake `EMBED_FILES` 嵌入 app 分区 |
-| `assets/emotions/*.rle` | 21 种情绪的眼动画（36 个文件，约 0.6MB）：打进 assets 分区而非 app 分区（见下） |
+| `assets/emotions/*.rle` | 21 种情绪和 3 个状态表情（聆听中、看向左/右）的眼动画（39 个文件，约 0.63MB）：打进 assets 分区而非 app 分区（见下） |
 | `tools/` | 表情生成器 `gen_eyes.py`、转换脚本 `gif_to_rgb565.py`、源 GIF 与预览图 `preview_all.png` |
 
 ## 双眼动画素材管线
@@ -77,16 +77,28 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
 
 ### 表情怎么被触发
 
-- **服务端情绪词**（默认路径）：大模型回复时下发情绪词，`SetEmotion` 收到后切换双眼；
-  状态机每次切换状态会重发 `neutral`。
-- **点表情**：MCP 工具 `self.eyes.set_expression`（`YiHezai.cc`）调用
-  `YiHezaiEyeDisplay::SetExpressionOverride`，立即切到指定表情并保持 `duration_ms` 毫秒。
-  生效期间下发情绪不改变画面，到时回到这期间最新一次下发的情绪；再点一个表情会替换并重新计时。
-  表情名大小写不敏感；拼错时工具返回可用表情清单，画面不变。
+该显示哪个表情由 `eye_expression.h` 决定，显示类只负责把结果喂给 `ApplyEmotionEyes`。
+同一时刻有多路输入时，按下面的顺序取最靠前的一个：
 
-该显示哪个表情由 `eye_expression.h` 决定（临时表情优先），显示类只负责把结果喂给
-`ApplyEmotionEyes`。**新增或改名表情**：改 `tools/gen_eyes.py` 的情绪表并重新生成素材，
-同时修改 `YiHezai.cc` 里的 `kExpressionHelp`（工具描述和出错提示用的清单）。
+1. **临时表情**：MCP 工具 `self.eyes.set_expression`（`YiHezai.cc`）调用
+   `YiHezaiEyeDisplay::SetExpressionOverride`，立即切到指定表情并保持 `duration_ms` 毫秒。
+   生效期间其他输入都不改变画面，到时回到此刻该显示的表情；再点一个表情会替换并重新计时。
+   表情名大小写不敏感；拼错时工具返回可用表情清单，画面不变。唤醒应答也走这条通道。
+2. **眼神跟随**：`basic_control` 执行 `turn_left` / `turn_right` 后，眼睛看向机器人要转的
+   那一侧（`SetMotionGaze`，方向与动作名一致：`look_left` = 机器人自己的左侧），收到 `stop`、
+   前进后退或 10 秒内没有后续命令时回正。`basic_control` 只发一帧串口命令，固件不知道动作
+   何时结束，所以只能按命令触发加超时。
+3. **聆听中**：设备在听用户说话时（状态机下发"聆听中"）显示 `listening`——睁大眼睛专注地
+   看着对方。说话、待命时不起作用。
+4. **下发的情绪**：大模型回复时下发情绪词，`SetEmotion` 收到后切换双眼；状态机每次切换
+   状态会重发 `neutral`。没有情绪时显示 `neutral`。
+
+**唤醒应答**：状态机进入"连接中"（被叫醒、按键或手动开始聆听）时，眼睛先愣一下
+（`surprised`，0.5 秒）再进入聆听；如果此时正有点的表情在显示，则不抢它的画面。
+
+**新增或改名表情**：改 `tools/gen_eyes.py` 的表情表并重新生成素材，同时修改 `YiHezai.cc`
+里的 `kExpressionHelp`（工具描述和出错提示用的清单）；状态表情的名字要与 `eye_expression.h`
+一致。
 
 ## 开机即眼（眼模式）
 
@@ -96,8 +108,8 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
 1. **进入**：主屏 `SetupUI` 先构建完整小智 chrome（保证框架对象有效），随即隐藏全部
    chrome、一次性闩锁进入眼模式，并带动副屏一起铺上开机默认眼。
 2. **之后** `SetStatus`/`SetChatMessage`/`ShowNotification` 不再显示普通状态字与对话
-   字幕（串口日志可查），`SetEmotion` 按情绪切换双眼动画（见「情绪眼动画」）；
-   断网/告警不回退到 UI。
+   字幕（串口日志可查）；`SetEmotion` 按情绪切换双眼动画，"连接中/聆听中"两个状态会
+   联动表情（见「表情怎么被触发」）；断网/告警不回退到 UI。
 3. **必须人看的系统信息**（激活码、配网热点+网址、OTA 进度）走眼模式通知条
    （`eye_notification_`，挂在 screen 顶层的独立 label，不依赖被隐藏的状态栏）：
    `Application::Alert` 经 `ShowNotification` 显示，按调用方时长显示后自动隐藏，

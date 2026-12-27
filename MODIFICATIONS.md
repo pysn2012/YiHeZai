@@ -55,3 +55,20 @@ MCP 工具、网络与 OTA 逻辑均未改动。
 | `ESP32-S3/main/boards/qlb/yihezai/tools/gen_eyes.py` | 只在文件头注释里加了一句：改情绪表时要同步修改 `YiHezai.cc` 的 `kExpressionHelp` |
 | `ESP32-S3/main/boards/qlb/yihezai/README.md` | 工具表加入新工具；目录结构加入 `eye_expression.h`；新增「表情怎么被触发」一节 |
 | `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.102` 改为 `2.4.103` |
+
+## v0.4（2026-12-27）
+
+固件版本 `2.4.104`。两部分改动：**修正左右眼素材画反**（v0.2、v0.3 的真机问题），
+以及**状态联动**（聆听中、唤醒应答、转向时眼神跟随）。机器人控制、音频、网络与 OTA 逻辑均未改动。
+
+| 文件 | 改动 |
+| --- | --- |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/gen_eyes.py` | 左右约定改正：v0.2/v0.3 假设主屏是机器人的右眼、内侧在画面右侧，真机上主屏的画面左侧朝向另一只眼，结果两眼的内外侧整体画反（斗鸡眼变成往外看、困的 Z 出现在两眼之间）。现在主屏素材（`_right`）按"内侧在画面左侧"画，副屏素材（`_left`）相反；预览图按观众视角排列。另新增 3 个状态表情 `listening`、`look_left`、`look_right` |
+| `ESP32-S3/main/boards/qlb/yihezai/assets/emotions/*.rle` | 重新生成：有独立左眼素材的 15 种情绪里，14 种的两个文件都变了（共 28 个），`winking` 的画面不受内外侧影响、没有变化；两眼共用素材的 6 种情绪和开机默认眼逐字节不变。新增 `listening_right.rle`、`look_left_right.rle`、`look_right_right.rle`。共 39 个文件 634,754 字节 |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/*.gif`、`preview_all.png` | 源 GIF 与预览图随素材重新生成 |
+| `ESP32-S3/main/boards/qlb/yihezai/eye_expression.h` | 表情选择加入对话状态和眼神：优先级为临时表情 > 眼神跟随 > 聆听中 > 下发的情绪；新增状态表情的名字、唤醒应答（`surprised` 0.5 秒）和眼神保持时长（10 秒）的常量、`WantsWakeAck` |
+| `ESP32-S3/main/boards/qlb/yihezai/yihezai_eye_display.h`、`yihezai_eye_display.cc` | `SetStatus` 把状态字翻译成对话状态并联动表情（进入"连接中"触发唤醒应答）；新增 `SetMotionGaze`（转向时看向一侧，到时或收到停止时回正）；临时表情和眼神共用一个"最早到期"的 `esp_timer`（替换 v0.3 的临时表情定时器）；更正注释里"机器人的右眼"的说法 |
+| `ESP32-S3/main/boards/qlb/yihezai/YiHezai.cc` | `self.robot.basic_control` 成功执行后调用 `SetMotionGaze`：`turn_left`/`turn_right` 看向对应一侧，其余动作回正 |
+| `ESP32-S3/main/boards/qlb/yihezai/README.md` | 左右约定改为观众视角的说明；「表情怎么被触发」改写为完整的优先级和状态联动说明；素材数量与状态表情 |
+| `ESP32-S3/main/CMakeLists.txt` | 只更新了素材数量和状态表情的注释，构建逻辑未变 |
+| `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.103` 改为 `2.4.104` |
