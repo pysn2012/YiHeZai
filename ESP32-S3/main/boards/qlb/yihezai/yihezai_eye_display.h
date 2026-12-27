@@ -29,6 +29,10 @@ class SecondaryDisplay;  // 前向声明，实现里 include
  * 临时表情（SetExpressionOverride，MCP 工具 self.eyes.set_expression 用）和眼神跟随
  * （SetMotionGaze，basic_control 转向用）都有时限，到时自动回到此刻该显示的表情；
  * 该显示哪个表情由 eye_expression.h 决定。
+ *
+ * 角色（SetCharacter，MCP 工具 self.eyes.set_character 用）：normal（默认，正常角色）
+ * 与 sharingan（写轮眼角色）。每次被叫醒（SetStatus 进入"连接中"）先把角色复位为
+ * normal 再走唤醒应答；切换角色会清掉正在生效的临时表情。
  */
 class YiHezaiEyeDisplay : public SpiLcdDisplay {
 public:
@@ -52,9 +56,15 @@ public:
 
     // 临时指定表情（主线程调用，例如 MCP 工具回调）：立即切到 expression 并保持
     // duration_ms 毫秒（<=0 则一直保持到被替换），期间下发的情绪不打断它，到时回到
-    // 当前情绪。expression 必须是 assets 分区里已有素材的表情名（<expression>_right.rle），
-    // 否则返回 false 且不改变显示。
+    // 当前角色此刻该显示的表情。expression 是语义名：正常角色只接受 21 个标准情绪；
+    // 写轮眼角色另接受 furious 和三种瞳术表情（mangekyo / eternal_mangekyo /
+    // rinnegan）。不接受的名字、或对应素材不存在时返回 false 且不改变显示。
     bool SetExpressionOverride(const std::string& expression, int duration_ms);
+
+    // 切换角色（主线程调用，MCP 工具 self.eyes.set_character 回调）：character 取
+    // normal / sharingan。切换成功会清掉正在生效的临时表情、重排到期定时器并刷新双眼；
+    // 已经是该角色时不动画面（也不打断临时表情）。无效名字返回 false 且不改变显示。
+    bool SetCharacter(const std::string& character);
 
     // 眼神跟随（主线程调用，basic_control 回调用）：direction 取 eye_expression 的
     // kGazeLeft / kGazeRight，机器人转向时看向要转的那一侧；0（停止、前进后退）立即回正。
@@ -75,8 +85,9 @@ private:
     void ScheduleExpiry();
     void ExpireDueExpressions();  // 到期定时器的回调里调用，自行持锁
 
-    // 情绪 -> 双眼动画切换（需已持锁）：按文件名查 assets 分区的
-    // emotions/<情绪>_right|_left.rle，未收录情绪回退 neutral，查不到则保持现状
+    // 表情 -> 双眼动画切换（需已持锁）：按文件名查 assets 分区的
+    // emotions/<表情>_right|_left.rle。正常角色未收录的情绪回退 neutral；写轮眼角色
+    // 缺失的素材按 sharingan_3tomoe -> neutral 回退；都查不到则保持现状
     void ApplyEmotionEyes(const std::string& emotion);
 
     // 眼模式系统通知条：显示文本并置顶；duration_ms>0 到时自动隐藏，<=0 持久
@@ -87,7 +98,7 @@ private:
     SecondaryDisplay* secondary_ = nullptr;
     bool eye_mode_ = false;  // 一次性闩锁：进入眼睛模式后不再回退
     std::string current_emotion_;  // 当前播放的情绪（去重，避免重复重建画布）
-    eye_expression::State expression_state_;  // 下发的情绪、临时表情、状态、眼神；仅持锁访问
+    eye_expression::State expression_state_;  // 下发的情绪、临时表情、状态、眼神、角色；仅持锁访问
     int64_t override_deadline_us_ = 0;        // 临时表情的截止时刻（esp_timer 时间）；仅持锁访问
     int64_t gaze_deadline_us_ = 0;            // 眼神跟随的截止时刻（esp_timer 时间）；仅持锁访问
     lv_obj_t* eye_notification_ = nullptr;      // 挂 screen 的独立通知条

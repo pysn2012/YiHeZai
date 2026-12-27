@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""易盒崽眼睛表情生成器：渲染 21 种情绪和 3 个状态联动表情的双眼动画，并转换成固件播放器用的 REYE 素材。
+"""易盒崽眼睛表情生成器：渲染正常角色的 21 种情绪 + 3 个状态联动表情，以及写轮眼角色的三勾玉打底、万花筒/永恒万花筒/轮回眼三种瞳术素材和 5 个写轮眼专属表情（sharingan_happy/angry/surprised/look_left/look_right），并转换成固件播放器用的 REYE 素材。
 
 用法（在 ESP32-S3/main/boards/qlb/yihezai/tools 目录下）：
   python gen_eyes.py                 # 重新生成全部素材：GIF 源文件写到本目录，.rle 写到 ../assets
@@ -16,6 +16,17 @@
   right_eye.rle      开机默认眼（neutral），嵌在 app 里，由 CMake 的 EMBED_FILES 引用
   状态联动表情（listening 聆听中、look_left / look_right 看向机器人自己的左/右侧）同上命名，
   两眼画面相同，只有 _right
+  写轮眼角色素材：
+    sharingan_3tomoe  三勾玉写轮眼（默认/中性/聆听中；旋转；两眼相同，只有 _right）
+    mangekyo          万花筒写轮眼（写轮眼角色的瞳术表情；旋转；只有 _right）
+    eternal_mangekyo  永恒万花筒写轮眼（瞳术表情；旋转；只有 _right）
+    rinnegan          轮回眼（瞳术表情；正圆同心环、静止单帧；只有 _right）
+    sharingan_happy / sharingan_surprised / sharingan_look_left / sharingan_look_right
+                      两眼画面相同，只有 _right
+    sharingan_angry   上眼皮有倾斜，左右眼画面不同，_right 和 _left 各一份
+  写轮眼素材不是服务端情绪词：写轮眼角色下由固件按情绪/状态映射（见 eye_expression.h），
+  其中 mangekyo / eternal_mangekyo / rinnegan / angry / furious / happy / surprised 也可通过
+  self.eyes.set_expression 在写轮眼角色下临时点名
 
 左右约定（v0.4 按真机实测修正）：主屏（加载 _right 素材）上，画面的左侧朝向另一只眼，
 外侧在画面右侧；副屏（_left）相反。也就是站在机器人正前方看，_right 是右边那只眼、
@@ -34,9 +45,9 @@ v0.2、v0.3 曾按"主屏是机器人的右眼、内侧在画面右侧"去画，
     视线、星光、整眼抖动是画面方向，两眼保持一致（光源方向相同、看向同一处），
     高光位置也不镜像。
   - 素材名最长 31 字节（固件的资产表字段宽度），情绪名不要超过 20 个字符。
-  - 情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里（YiHezai.cc 的
-    kExpressionHelp），增删或改名情绪时要同步修改那里；状态联动表情的名字则要与固件的
-    eye_expression.h 保持一致。
+  - 正常角色的 21 个情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里
+    （YiHezai.cc 的 kExpressionHelp），增删或改名情绪时要同步修改那里；状态联动表情和
+    写轮眼角色的素材名、映射关系要与固件的 eye_expression.h 保持一致。
 """
 
 import argparse
@@ -70,6 +81,13 @@ COLORS = {
     "heart": (255, 60, 100),
     "star": (255, 214, 64),
     "doze": (255, 236, 160),      # 瞌睡的 Z
+    "sharingan": (188, 6, 10),        # 写轮眼/万花筒/轮回写轮眼亮红
+    "sharingan_mid": (164, 4, 8),     # 写轮眼红中层（虹膜/中心渐变）
+    "sharingan_deep": (138, 4, 10),   # 写轮眼红内层（靠瞳孔的深红）
+    "sharingan_ring": (110, 10, 18),  # 暗红细环：勾玉环、花瓣分隔、轮回写轮眼同心环
+    "sharingan_dark": (52, 4, 8),     # 轮回写轮眼中心的暗红瞳
+    "rinnegan": (147, 139, 160),      # 轮回眼虹膜淡紫灰
+    "rinnegan_rim": (128, 114, 142),  # 轮回眼外缘稍深的紫灰
 }
 
 
@@ -77,8 +95,15 @@ def _mix(a, b):
     return tuple((x + y) // 2 for x, y in zip(a, b))
 
 
-def build_palette_image(with_blends: bool = True) -> Image.Image:
-    colors = list(dict.fromkeys(COLORS.values()))
+# 瞳术专用色只在画瞳术时进调色板：普通表情的调色板和混合色保持 v0.4 原样，
+# 重新生成时原有素材逐字节不变
+DOJUTSU_COLOR_KEYS = ("sharingan", "sharingan_mid", "sharingan_deep", "sharingan_ring",
+                      "sharingan_dark", "rinnegan", "rinnegan_rim")
+
+
+def build_palette_image(with_blends: bool = True, dojutsu: bool = False) -> Image.Image:
+    keys = list(COLORS) if dojutsu else [k for k in COLORS if k not in DOJUTSU_COLOR_KEYS]
+    colors = list(dict.fromkeys(COLORS[k] for k in keys))
     if with_blends:
         base = list(colors)
         for i, a in enumerate(base):
@@ -118,6 +143,8 @@ class Pose:
     heart: float = 0.0       # 小爱心上飘进度 0..1，0 = 没有
     zzz: int = 0             # 显示几个 Z（0..3）
     sparkle: float = -1.0    # 星光扫过虹膜的位置 0..1，负数 = 没有
+    sharingan: str = ""      # 瞳术图案：空 = 普通眼睛；tomoe1/2/3、mangekyo、eternal_mangekyo、rinnegan、rinne_sharingan
+    spin: float = 0.0        # 图案的旋转角（度，屏幕顺时针为正）
 
 
 @dataclass
@@ -179,6 +206,233 @@ def _drop(r, steps=48):
     return pts
 
 
+def _lerp_table(table, x):
+    """分段线性插值；table 为 [(x0, y0), ...]，x0 递增。"""
+    if x <= table[0][0]:
+        return table[0][1]
+    if x >= table[-1][0]:
+        return table[-1][1]
+    for (x0, y0), (x1, y1) in zip(table, table[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return table[-1][1]
+
+
+def _polar(radius, deg):
+    a = math.radians(deg)
+    return radius * math.cos(a), radius * math.sin(a)
+
+
+# ---------------------------------------------------------------- 瞳术几何
+# 以下坐标全部以虹膜半径 1 为基准（渲染时乘 44*k），角度 0° 向右、屏幕顺时针为正。
+# 几何与配色按 deliverables/eyes/t1.4 下 7 张参考图（1440x1440）的逐像素测量确定。
+
+# 勾玉：尾巴轮廓以圆头半径为单位，给出相对圆头中心 (向外, 顺时针切向) 的点。
+# 尾巴从圆头逆时针一侧长出，向外伸的同时顺时针勾出，末梢收成细尖；圆头单独画圆。
+TOMOE_HEAD_R = 0.133
+TOMOE_TAIL_OUT = [(0.0, -1.0), (0.45, -0.95), (0.75, -0.875), (1.05, -0.745), (1.35, -0.55),
+                  (1.50, -0.40), (1.65, -0.195), (1.80, 0.09), (1.95, 0.54), (2.08, 0.80)]
+TOMOE_TAIL_BACK = [(1.95, 0.80), (1.80, 0.72), (1.65, 0.48), (1.50, 0.31), (1.35, 0.19),
+                   (1.20, 0.08), (1.05, 0.01), (0.90, 0.34), (0.75, 0.64)]
+
+# 单/双/三勾玉写轮眼：黑外框、虹膜红渐变、穿过勾玉圆头的暗红细环、勾玉、瞳孔
+# 径向渐变用调色板里的原色和 50% 混合色分带近似（(外半径, 色名)）：
+#   c_dim=深红+暗红环色，c_151=中红+深红，c_163=亮红+深红，c_176=亮红+中红
+TOMOE_RIM = 0.066
+TOMOE_BANDS = ((0.90, "c176"), (0.80, "sharingan"), (0.52, "c163"), (0.42, "c151"),
+               (0.31, "sharingan_deep"), (0.20, "cdim"))
+TOMOE_RING_R, TOMOE_RING_W = 0.600, 0.026
+TOMOE_ORBIT = 0.600                # 勾玉圆头中心所在半径
+TOMOE_PUPIL = 0.167
+
+# 万花筒写轮眼（六芒星）：6 个花瓣尖朝 -90°+60°k，红色底盘半径 0.505。
+#   - 外缘 MK_OUT(a)、花瓣内缘/花瓣间黑色弧带中线 MK_ARC(a)：a 为离最近瓣尖的角距（0..30°，60° 周期），查表。
+#   - MK_ARC 绕一圈是一条宽 MK_ARC_W 的波浪黑带：瓣尖方向半径最小（与中央波浪环相切），
+#     谷底方向最大；谷底带子内缘正好落在红底边缘 0.505，超出红底的部分并进黑底。
+#   - 中央波浪黑环：中线半径查 MK_RING1（a=0 瓣尖方向最靠外、a=30 谷底方向最靠里），环宽 MK_RING_W。
+#   - 花瓣分带：>0.85 中红，0.74–0.85 亮红+中红，<0.74 亮红。
+MK_TIP0 = -90.0
+MK_BASE = 0.505
+MK_OUT = [(0, 0.935), (3, 0.887), (6, 0.830), (9, 0.775), (12, 0.724), (15, 0.678),
+          (18, 0.634), (21, 0.597), (24, 0.564), (27, 0.534), (30, 0.505)]
+MK_ARC = [(0, 0.372), (3, 0.377), (6, 0.387), (7, 0.394), (8, 0.3975), (9, 0.4015),
+          (10, 0.406), (11, 0.410), (12, 0.414), (13, 0.419), (14, 0.4235), (15, 0.4285),
+          (16, 0.434), (17, 0.439), (18, 0.444), (19, 0.4505), (20, 0.4555), (21, 0.462),
+          (22, 0.469), (23, 0.475), (24, 0.4825), (25, 0.489), (26, 0.497), (27, 0.504),
+          (28, 0.511), (29, 0.518), (30, 0.525)]
+MK_ARC_W = 0.041
+MK_PETAL_BANDS = ((0.935, "sharingan_mid"), (0.85, "c176"), (0.74, "sharingan"))
+# 中央波浪黑环：中线半径查 MK_RING1（a 为离瓣尖角距，a=0 瓣尖处最靠外、a=30 谷底最靠里），环宽 MK_RING_W
+MK_RING1 = [(0, 0.372), (3, 0.364), (6, 0.358), (9, 0.3515), (12, 0.3465), (15, 0.343),
+            (18, 0.3395), (21, 0.337), (24, 0.3355), (27, 0.3345), (30, 0.334)]
+MK_RING_W = 0.035
+MK_CORE_BANDS = ((0.31, "sharingan_mid"), (0.28, "c151"), (0.235, "sharingan_deep"), (0.19, "cdim"))
+MK_PUPIL = 0.134
+
+# 永恒万花筒写轮眼：万花筒图案上叠 3 片黑色刀刃（朝 90°/210°/330°，与星形尖错开 60°），中心盖红色圆瞳。
+# ET_BLADE 以离刀刃中轴的角距 δ（0..60°）查刀刃外缘半径。
+ET_BLADE = [(0, 0.723), (2, 0.678), (4, 0.619), (6, 0.568), (8, 0.520), (10, 0.476), (12, 0.438),
+            (14, 0.406), (16, 0.378), (18, 0.356), (20, 0.334), (22, 0.312), (24, 0.294),
+            (26, 0.280), (28, 0.267), (30, 0.254), (32, 0.244), (34, 0.234), (36, 0.225),
+            (38, 0.217), (40, 0.210), (44, 0.199), (48, 0.188), (52, 0.179), (56, 0.171), (60, 0.166)]
+ET_BLADES = (90.0, 210.0, 330.0)
+ET_CORE = 0.134
+
+# 轮回眼：淡紫灰虹膜 + 6 重黑色同心圆环 + 很小的瞳孔；每环都是正圆，静止单帧，不加扫光/高光
+RINNEGAN_RIM = 0.024
+RINNEGAN_RINGS = (0.150, 0.289, 0.427, 0.565, 0.703, 0.841)
+RINNEGAN_RING_W = 0.031
+RINNEGAN_PUPIL = 0.033
+
+# 轮回写轮眼：红虹膜 + 3 重暗红同心环，每环 3 个勾玉（共 9 个），中心暗红圆瞳。
+# RS_TOMOE：(环半径/勾玉圆头所在半径, 3 个勾玉圆头的方向)；三环彼此错开 60°。
+RS_RIM = 0.049
+RS_RING_W = 0.022
+RS_CORE = 0.134
+RS_HEAD_R = 0.065
+RS_TAIL_SCALE = 1.02
+RS_TOMOE = ((0.808, (0.0, 120.0, 240.0)), (0.574, (60.0, 180.0, 300.0)), (0.328, (0.0, 120.0, 240.0)))
+
+
+def _tomoe(head_deg, orbit, head_r, tail_scale=1.0):
+    """勾玉：返回 (圆头圆心, 尾巴多边形)，归一化坐标（虹膜半径=1）。"""
+    th = math.radians(head_deg)
+    ux, uy = math.cos(th), math.sin(th)        # 向外
+    vx, vy = -uy, ux                           # 顺时针切向（屏幕 y 向下）
+    hx, hy = orbit * ux, orbit * uy
+    pts = []
+    for u, v in TOMOE_TAIL_OUT + TOMOE_TAIL_BACK:
+        u *= tail_scale
+        v *= tail_scale
+        pts.append((hx + head_r * (u * ux + v * vx), hy + head_r * (u * uy + v * vy)))
+    return (hx, hy), pts
+
+
+def _draw_sharingan(d, P, cx, cy, k, pattern, spin, col, s):
+    """在虹膜位置 (cx, cy) 画瞳术（含虹膜底色和外框）；k 为虹膜缩放，spin 为顺时针旋转角（度）。
+
+    图案坐标以虹膜半径 44 为基准（用 k 缩放），全部画在半径 44*k 以内。
+    pattern：tomoe1 / tomoe2 / tomoe3（单/双/三勾玉）、mangekyo（万花筒）、
+    eternal_mangekyo（永恒万花筒）、rinnegan（轮回眼）、rinne_sharingan（轮回写轮眼）。
+    """
+    red, red_mid, red_deep = col["sharingan"], col["sharingan_mid"], col["sharingan_deep"]
+    red_ring, red_dark = col["sharingan_ring"], col["sharingan_dark"]
+    purple, purple_rim = col["rinnegan"], col["rinnegan_rim"]
+    black = col["pupil"]
+    cdim = _mix(red_deep, red_ring)      # 最深的红：瞳缘/内圈
+    c151 = _mix(red_mid, red_deep)       # 深红到中红之间
+    c163 = _mix(red, red_deep)           # 中红到亮红之间
+    c176 = _mix(red, red_mid)            # 亮红到中红之间
+    tones = {"sharingan": red, "sharingan_mid": red_mid, "sharingan_deep": red_deep,
+             "c176": c176, "c163": c163, "c151": c151, "cdim": cdim}
+
+    def Q(x, y):              # 归一化坐标（虹膜半径=1）→ 画布坐标
+        return P(cx + x * 44 * k, cy + y * 44 * k)
+
+    def disc(x, y, r, fill=black):
+        x0, y0 = Q(x - r, y - r)
+        x1, y1 = Q(x + r, y + r)
+        d.ellipse((x0, y0, x1, y1), fill=fill)
+
+    def poly(pts, fill=black):
+        d.polygon([Q(x, y) for x, y in pts], fill=fill)
+
+    def ring(radius, width, fill=black):
+        """以 radius 为中线、width 为宽度的圆环。"""
+        r = radius + width / 2
+        w = max(1, round(width * 44 * k * s))
+        d.ellipse((Q(-r, -r), Q(r, r)), outline=fill, width=w)
+
+    def bands(steps):
+        """从大到小叠画同心圆，逐步露出内层颜色（steps: (外半径, 色名)）。"""
+        for radius, key in steps:
+            disc(0, 0, radius, tones[key])
+
+    if pattern in ("tomoe1", "tomoe2", "tomoe3"):
+        count = int(pattern[-1])
+        disc(0, 0, 1.0, black)                       # 外框
+        disc(0, 0, 1.0 - TOMOE_RIM, red_mid)         # 最外圈略暗
+        bands(TOMOE_BANDS)                           # 虹膜径向渐变
+        ring(TOMOE_RING_R, TOMOE_RING_W, red_ring)   # 穿过勾玉圆头中心的暗红细环
+        for i in range(count):
+            (hx, hy), tail = _tomoe(spin - 60 + i * 360.0 / count, TOMOE_ORBIT, TOMOE_HEAD_R)
+            disc(hx, hy, TOMOE_HEAD_R)
+            poly(tail)
+        disc(0, 0, TOMOE_PUPIL)
+        return
+
+    if pattern in ("mangekyo", "eternal_mangekyo"):
+        disc(0, 0, 1.0, black)                       # 黑色虹膜底（含外框）
+        disc(0, 0, MK_BASE, red)                     # 红色底盘：相邻花瓣在谷底相连
+
+        def petal(tip, r_cap):
+            """一片叶形花瓣：外缘半径 min(MK_OUT(a), r_cap)，内缘 min(MK_ARC(a), MK_OUT(a))（谷底收成一点）。"""
+            out = [(a, min(_lerp_table(MK_OUT, a), r_cap)) for a in range(0, 31, 2)]
+            inn = [(a, min(_lerp_table(MK_ARC, a), _lerp_table(MK_OUT, a))) for a in range(0, 31, 2)]
+            return ([_polar(r, tip + a) for a, r in out] + [_polar(r, tip + a) for a, r in reversed(inn)] +
+                    [_polar(r, tip - a) for a, r in inn] + [_polar(r, tip - a) for a, r in reversed(out)])
+
+        for i in range(6):                           # 6 片花瓣：从外到内叠 3 层分带
+            tip = spin + MK_TIP0 + 60 * i
+            for r_cap, key in MK_PETAL_BANDS:
+                poly(petal(tip, r_cap), tones[key])
+
+        outer, inner = [], []                        # 花瓣内侧的黑色波浪环（MK_ARC 绕一圈）
+        half = MK_ARC_W / 2
+        for deg in range(0, 361):
+            a = abs(((deg - MK_TIP0 + 30) % 60) - 30)        # 离最近瓣尖的角距 0..30
+            rr = _lerp_table(MK_ARC, a)
+            outer.append(_polar(rr + half, spin + deg))
+            inner.append(_polar(rr - half, spin + deg))
+        poly(outer + inner[::-1], black)
+
+        outer, inner = [], []                        # 中央波浪黑环
+        for deg in range(0, 361):
+            a = abs(((deg - MK_TIP0 + 30) % 60) - 30)
+            rr = _lerp_table(MK_RING1, a)
+            outer.append(_polar(rr + MK_RING_W / 2, spin + deg))
+            inner.append(_polar(rr - MK_RING_W / 2, spin + deg))
+        poly(outer + inner[::-1], black)
+        bands(MK_CORE_BANDS)                         # 中央红区渐变（环内）
+
+        if pattern == "eternal_mangekyo":
+            for blade in ET_BLADES:                  # 3 片黑色刀刃（覆盖内圈）
+                pts = [_polar(_lerp_table(ET_BLADE, abs(dd)), spin + blade + dd) for dd in range(-60, 61, 2)]
+                poly(pts, black)
+            disc(0, 0, ET_CORE, red_mid)             # 红色圆瞳
+        else:
+            disc(0, 0, MK_PUPIL)                     # 黑色瞳孔
+        return
+
+    if pattern == "rinnegan":
+        disc(0, 0, 1.0, purple_rim)                  # 细的深紫灰外缘
+        disc(0, 0, 1.0 - RINNEGAN_RIM, purple)
+        for radius in RINNEGAN_RINGS:
+            ring(radius, RINNEGAN_RING_W, black)
+        disc(0, 0, RINNEGAN_PUPIL)
+        return
+
+    if pattern == "rinne_sharingan":
+        disc(0, 0, 1.0, black)                       # 外框
+        disc(0, 0, 1.0 - RS_RIM, red)
+        ring(0.745, 0.075, red_mid)                  # 外/中环之间的暗带
+        ring(0.45, 0.18, c176)                       # 中/内环之间的暗带
+        disc(0, 0, 0.24, c176)                       # 中心亮晕往瞳缘渐暗
+        disc(0, 0, 0.19, red_mid)
+        disc(0, 0, 0.155, c151)
+        for orbit, _ in RS_TOMOE:
+            ring(orbit, RS_RING_W, red_ring)         # 穿过勾玉圆头中心的同心环
+        disc(0, 0, RS_CORE, red_dark)                # 中心暗红瞳
+        for orbit, angles in RS_TOMOE:
+            for ang in angles:
+                (hx, hy), tail = _tomoe(spin + ang, orbit, RS_HEAD_R, RS_TAIL_SCALE)
+                disc(hx, hy, RS_HEAD_R)
+                poly(tail)
+        return
+
+    raise ValueError(f"未知瞳术图案: {pattern}")
+
+
 # ---------------------------------------------------------------- 渲染
 
 def render_eye(pose: Pose, *, side: int = 1, aa: bool = True) -> Image.Image:
@@ -220,16 +474,20 @@ def render_eye(pose: Pose, *, side: int = 1, aa: bool = True) -> Image.Image:
         d.polygon(body, fill=col["sclera"])
         gx, gy = pose.gaze_x * 48.0, pose.gaze_y * 48.0
         k = pose.iris_scale
-        disc(gx, gy - 2, 52 * k, 52 * k, col["ring"])
-        disc(gx, gy - 2, 44 * k, 44 * k, col["iris"])
-        if pose.pupil == "heart":
-            d.polygon([(P(gx + x, gy - 2 + y)) for x, y in _heart(27 * pose.pupil_scale)], fill=col["heart"])
-        elif pose.pupil == "star":
-            d.polygon([(P(gx + x, gy - 2 + y)) for x, y in _star(27 * pose.pupil_scale)], fill=col["star"])
+        if pose.sharingan:
+            # 瞳术：虹膜底色、外框、渐变和图案全部由 _draw_sharingan 画（半径 44*k），不画高光
+            _draw_sharingan(d, P, gx, gy - 2, k, pose.sharingan, pose.spin, col, s)
         else:
-            disc(gx, gy - 2, 22 * pose.pupil_scale, 22 * pose.pupil_scale, col["pupil"])
-        disc(gx - 19 * k, gy - 20 * k, 15 * k, 12 * k, col["sclera"])      # 大高光，固定在左上
-        disc(gx + 17 * k, gy + 19 * k, 6 * k, 5 * k, col["sclera"])        # 小高光，固定在右下
+            disc(gx, gy - 2, 52 * k, 52 * k, col["ring"])
+            disc(gx, gy - 2, 44 * k, 44 * k, col["iris"])
+            if pose.pupil == "heart":
+                d.polygon([(P(gx + x, gy - 2 + y)) for x, y in _heart(27 * pose.pupil_scale)], fill=col["heart"])
+            elif pose.pupil == "star":
+                d.polygon([(P(gx + x, gy - 2 + y)) for x, y in _star(27 * pose.pupil_scale)], fill=col["star"])
+            else:
+                disc(gx, gy - 2, 22 * pose.pupil_scale, 22 * pose.pupil_scale, col["pupil"])
+            disc(gx - 19 * k, gy - 20 * k, 15 * k, 12 * k, col["sclera"])   # 大高光，固定在左上
+            disc(gx + 17 * k, gy + 19 * k, 6 * k, 5 * k, col["sclera"])     # 小高光，固定在右下
 
         mask = Image.new("L", (S, S), 0)
         m = ImageDraw.Draw(mask)
@@ -329,7 +587,8 @@ def render_eye(pose: Pose, *, side: int = 1, aa: bool = True) -> Image.Image:
 
     if s != 1:
         out = out.resize((SIZE, SIZE), Image.Resampling.BOX)
-    return out.quantize(palette=build_palette_image(with_blends=aa), dither=Image.Dither.NONE)
+    return out.quantize(palette=build_palette_image(with_blends=aa, dojutsu=bool(pose.sharingan)),
+                        dither=Image.Dither.NONE)
 
 
 # ---------------------------------------------------------------- 情绪定义
@@ -516,6 +775,83 @@ def _winking():
     half = replace(open_eye, open=0.5)
     wink = _hold((open_eye, half), 1) + _hold((open_eye, shut), 1) + _hold((open_eye, half), 1)
     return _hold((open_eye, open_eye), 10) + wink + _hold((open_eye, open_eye), 10) + wink
+
+
+# ---------------------------------------------------------------- 写轮眼角色素材
+
+# 写轮眼角色沿用/新增的瞳术素材（不是服务端情绪词，名字由固件按角色映射）。
+# 除轮回眼外都匀速旋转：周期角度 = 图案的对称角（3 重 120°、6 重 60°），最后一帧再转一步
+# 正好回到第一帧，循环无缝；按 80ms/帧，一次循环都在 1–3 秒内。
+# 轮回眼是正圆同心环（旋转对称），静止单帧，不加扫光/高光。图案两眼相同，只用 _right 素材。
+SHARINGAN_STYLES = [
+    ("sharingan_3tomoe", "tomoe3", 18, 120.0),             # 三勾玉写轮眼（写轮眼默认/中性/聆听）：120° / 18 帧，1440ms
+    ("mangekyo", "mangekyo", 18, 60.0),                    # 万花筒写轮眼（六芒星）：60° / 18 帧，1440ms
+    ("eternal_mangekyo", "eternal_mangekyo", 24, 120.0),   # 永恒万花筒写轮眼：120° / 24 帧，1920ms
+    ("rinnegan", "rinnegan", 1, 0.0),                       # 轮回眼：正圆同心环，静止单帧（不旋转、不扫描）
+]
+
+
+def _sharingan(pattern, frames, period_deg):
+    base = Pose(open=1.0, iris_scale=1.30, sharingan=pattern)
+    return [replace(base, spin=period_deg * i / frames) for i in range(frames)]
+
+
+SHARINGAN_BASE_EXPRESSIONS = [Expression(name, _sharingan(pattern, frames, step))
+                              for name, pattern, frames, step in SHARINGAN_STYLES]
+
+# 写轮眼角色专属表情：只用三勾玉 + 眼部动作（眼皮、倾斜、视线），不加大号贴纸；
+# 只做偏激进/基础的情绪（愉悦冷笑、生气/暴怒、惊讶）和两个静态转向眼神，
+# 伤心/哭/喜欢/困等不做，固件把它们回退到三勾玉。旋转表情与三勾玉同角速度：
+# 18 帧 × 6.67° = 120°，80ms/帧，1440ms/圈。
+SHARINGAN_SPIN_FRAMES = 18
+SHARINGAN_SPIN_PERIOD = 120.0
+
+
+def _sharingan_spin():
+    return [SHARINGAN_SPIN_PERIOD * i / SHARINGAN_SPIN_FRAMES
+            for i in range(SHARINGAN_SPIN_FRAMES)]
+
+
+def _sharingan_happy():
+    """写轮眼·愉悦/冷笑：下眼皮上抬眯眼（不闭眼），三勾玉保持可见并旋转；左右眼对称。"""
+    seq = []
+    for i, spin in enumerate(_sharingan_spin()):
+        open_ = 0.64 if (i // 3) % 2 == 0 else 0.60
+        seq.append(Pose(open=open_, squint=0.62, iris_scale=1.30, sharingan="tomoe3", spin=spin))
+    return seq
+
+
+def _sharingan_angry():
+    """写轮眼·生气/暴怒：上眼皮压低、强倾斜（内侧低外侧高）、眯成窄缝，带轻微抖动；
+    左右眼倾斜相反，需要 _right 和 _left 两份素材。"""
+    seq = []
+    for i, spin in enumerate(_sharingan_spin()):
+        phase = i % 6
+        seq.append(Pose(open=0.62 if phase < 3 else 0.58, squint=0.20,
+                        tilt=0.74 if phase < 3 else 0.78,
+                        dx=-1 if phase in (1, 4) else 1 if phase in (2, 5) else 0,
+                        iris_scale=1.30, sharingan="tomoe3", spin=spin))
+    return seq
+
+
+def _sharingan_surprised():
+    """写轮眼·惊讶：完全睁开、虹膜略缩（比默认三勾玉小一圈），仍见三勾玉并旋转；左右眼对称。"""
+    base = Pose(open=1.0, iris_scale=1.18, sharingan="tomoe3")
+    return [replace(base, spin=spin) for spin in _sharingan_spin()]
+
+
+def _sharingan_look(gaze):
+    """写轮眼·看向一侧：视线大幅偏过去并停住，三勾玉静止单帧。"""
+    return _hold(Pose(open=0.96, gaze_x=gaze, iris_scale=1.30, sharingan="tomoe3", spin=0.0), 1)
+
+
+SHARINGAN_EXPRESSIONS = [
+    Expression("sharingan_happy", _sharingan_happy()),
+    Expression("sharingan_angry", _sharingan_angry()),
+    Expression("sharingan_surprised", _sharingan_surprised()),
+    Expression("sharingan_look_left", _sharingan_look(0.8)),
+    Expression("sharingan_look_right", _sharingan_look(-0.8)),
+]
 
 
 # ---------------------------------------------------------------- 状态联动表情
@@ -727,8 +1063,10 @@ def main() -> int:
     aa = not args.no_aa
 
     rows, rendered, keep = [], {}, set()
-    for expr in EXPRESSIONS + STATE_EXPRESSIONS:
-        assert len(expr.name) <= 20, f"情绪名过长：{expr.name}"
+    all_exprs = EXPRESSIONS + STATE_EXPRESSIONS + SHARINGAN_BASE_EXPRESSIONS + SHARINGAN_EXPRESSIONS
+    assert len({e.name for e in all_exprs}) == len(all_exprs), "表情名有重复"
+    for expr in all_exprs:
+        assert len(expr.name) <= 20, f"表情名过长：{expr.name}"
         frames, needs_left = render_expression(expr, aa=aa)
         rendered[expr.name] = frames
         stems = [f"{expr.name}_right", f"{expr.name}_left"] if needs_left else [f"{expr.name}_right"]
@@ -746,7 +1084,7 @@ def main() -> int:
 
     build_previews(rendered, preview_dir, args.tag, keyframes=args.keyframes)
 
-    print("情绪\t总帧数\t主屏独立帧\t素材合计(字节)\t最大单帧(字节)\t素材方式")
+    print("表情\t总帧数\t主屏独立帧\t素材合计(字节)\t最大单帧(字节)\t素材方式")
     for name, n, uniq, total, largest, mode in rows:
         print(f"{name}\t{n}\t{uniq}\t{total}\t{largest}\t{mode}")
     if not args.preview_only:

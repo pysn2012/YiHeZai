@@ -1,25 +1,54 @@
 #ifndef EYE_EXPRESSION_H
 #define EYE_EXPRESSION_H
 
-// 眼睛表情选择：根据各路输入决定两眼此刻该显示哪个表情。
+// 眼睛表情选择：根据角色和各路输入决定两眼此刻该显示哪个表情。
 //
 // 纯逻辑，不依赖 ESP-IDF，可以在主机上编译和单元测试；yihezai_eye_display.cc 只负责
-// 把选出的表情名喂给 ApplyEmotionEyes（查不到素材时那里会回退到 neutral）。
+// 把选出的表情名喂给 ApplyEmotionEyes（查不到素材时那里会按角色回退）。
+//
+// 两个角色（MCP 工具 self.eyes.set_character 切换，默认正常角色）：
+//   normal    正常角色：21 种服务端情绪 + 3 个状态表情，与 v0.4 完全一致。
+//   sharingan 写轮眼角色：三勾玉打底；把情绪映射到少量写轮眼风格表情（偏激进，不做
+//             伤心/哭/喜欢/困等，这些回退三勾玉）；额外支持瞳术表情 mangekyo（万花筒）、
+//             eternal_mangekyo（永恒万花筒）、rinnegan（轮回眼，正圆静止单帧）。
+//   每次被叫醒（进入"连接中"）由显示类先把角色复位为 normal，再走唤醒应答。
 //
 // 优先级（高的在上）：
 //   1. 临时表情  MCP 工具 self.eyes.set_expression 点的表情，以及唤醒应答
 //   2. 眼神跟随  basic_control 转向时看向那一侧，kGazeHoldMs 毫秒内有效
 //   3. 聆听中    设备正在听用户说话
-//   4. 下发的情绪（大模型挑的情绪词），没有就是 neutral
+//   4. 下发的情绪（大模型挑的情绪词），没有就是当前角色的默认表情
 
 #include <string>
 
 namespace eye_expression {
 
-// 没有任何情绪输入时显示的默认表情
+// 没有任何情绪输入时显示的默认表情（正常角色）
 inline constexpr const char* kDefault = "neutral";
 
-// 状态联动用的表情名：素材由 tools/gen_eyes.py 生成，命名与情绪素材相同
+// 角色名：self.eyes.set_character 的取值（小写）
+inline constexpr const char* kCharacterNormal = "normal";
+inline constexpr const char* kCharacterSharingan = "sharingan";
+
+enum class Character { kNormal, kSharingan };
+
+// 写轮眼角色的素材名：默认（也是聆听中）复用三勾玉，其余为写轮眼专属表情
+inline constexpr const char* kSharinganDefault = "sharingan_3tomoe";
+inline constexpr const char* kSharinganHappy = "sharingan_happy";
+inline constexpr const char* kSharinganAngry = "sharingan_angry";
+inline constexpr const char* kSharinganSurprised = "sharingan_surprised";
+inline constexpr const char* kSharinganLookLeft = "sharingan_look_left";
+inline constexpr const char* kSharinganLookRight = "sharingan_look_right";
+
+// 写轮眼角色下可语音点名的三种瞳术表情（语义名与素材名相同）
+inline constexpr const char* kMangekyo = "mangekyo";
+inline constexpr const char* kEternalMangekyo = "eternal_mangekyo";
+inline constexpr const char* kRinnegan = "rinnegan";
+
+// 写轮眼角色下 angry 的别名：合并进同一个激进表情（sharingan_angry）
+inline constexpr const char* kFurious = "furious";
+
+// 状态联动用的表情名（正常角色素材；写轮眼角色由 Select 换成对应的 sharingan_* 素材）
 inline constexpr const char* kListening = "listening";  // 聆听中：专注地看着对方
 inline constexpr const char* kLookLeft = "look_left";    // 看向机器人自己的左侧
 inline constexpr const char* kLookRight = "look_right";  // 看向机器人自己的右侧
@@ -35,11 +64,91 @@ inline constexpr int kGazeNone = 0;
 inline constexpr int kGazeLeft = -1;
 inline constexpr int kGazeRight = 1;
 
+inline bool ParseCharacter(const std::string& name, Character* out) {
+    if (name == kCharacterNormal) {
+        if (out != nullptr) {
+            *out = Character::kNormal;
+        }
+        return true;
+    }
+    if (name == kCharacterSharingan) {
+        if (out != nullptr) {
+            *out = Character::kSharingan;
+        }
+        return true;
+    }
+    return false;
+}
+
+inline const char* CharacterName(Character character) {
+    return character == Character::kSharingan ? kCharacterSharingan : kCharacterNormal;
+}
+
+// 21 个服务端标准情绪词（正常角色 set_expression 可点名的全部）
+inline bool IsStandardEmotion(const std::string& name) {
+    static constexpr const char* kEmotions[] = {
+        "neutral", "happy",  "laughing", "sad",      "angry",    "crying", "surprised",
+        "shocked", "thinking", "confused", "embarrassed", "kissy", "loving", "winking",
+        "silly",   "funny",  "cool",     "confident", "relaxed", "sleepy", "delicious",
+    };
+    for (const char* emotion : kEmotions) {
+        if (name == emotion) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 情绪词或写轮眼语义名 -> 写轮眼角色该显示的素材名。
+// 只做：愉悦（happy/laughing/funny/silly/winking）、激进（angry/furious）、惊讶
+// （surprised/shocked）；其余标准情绪（包括不做的 sad/crying/loving/sleepy 等）和
+// 未知名字一律回退三勾玉（默认/平静）。
+inline std::string SharinganAsset(const std::string& name) {
+    if (name == "happy" || name == "laughing" || name == "funny" || name == "silly" ||
+        name == "winking") {
+        return kSharinganHappy;
+    }
+    if (name == "angry" || name == kFurious) {
+        return kSharinganAngry;
+    }
+    if (name == "surprised" || name == "shocked") {
+        return kSharinganSurprised;
+    }
+    if (name == kMangekyo) {
+        return kMangekyo;
+    }
+    if (name == kEternalMangekyo) {
+        return kEternalMangekyo;
+    }
+    if (name == kRinnegan) {
+        return kRinnegan;
+    }
+    return kSharinganDefault;
+}
+
+// 当前角色下允许临时点名的语义表情 -> 最终素材名；不允许则返回空串。
+// 正常角色只认 21 个标准情绪；写轮眼角色另认 furious 和三种瞳术表情。
+// 内部素材名（sharingan_3tomoe 等）、状态表情名（listening/look_left 等）和已废弃的
+// 一次性瞳术名都不允许点名。
+inline std::string ResolveOverride(Character character, const std::string& expression) {
+    if (character == Character::kNormal) {
+        return IsStandardEmotion(expression) ? expression : std::string();
+    }
+    if (IsStandardEmotion(expression) || expression == kFurious) {
+        return SharinganAsset(expression);
+    }
+    if (expression == kMangekyo || expression == kEternalMangekyo || expression == kRinnegan) {
+        return expression;
+    }
+    return std::string();
+}
+
 struct State {
     std::string emotion;               // 最近一次下发到 SetEmotion 的情绪词（空 = 还没有）
-    std::string override_expression;   // 生效中的临时表情（点的表情或唤醒应答），空 = 没有
+    std::string override_expression;   // 生效中的临时表情（点的语义名或唤醒应答），空 = 没有
     Status status = Status::kOther;    // 对话状态
     int gaze = kGazeNone;              // 生效中的眼神方向
+    Character character = Character::kNormal;  // 当前角色；默认正常，被叫醒时由显示类复位
 };
 
 // 刚进入"连接中"（被叫醒、按键或手动开始聆听）时要不要愣一下。
@@ -48,15 +157,28 @@ inline bool WantsWakeAck(const State& state) {
     return state.status == Status::kConnecting && state.override_expression.empty();
 }
 
+// 返回当前时刻该显示的素材名。正常角色与 v0.4 完全一致；写轮眼角色返回
+// sharingan_* 素材名，或在写轮眼角色下点名的瞳术表情素材名。
 inline std::string Select(const State& state) {
+    const bool sharingan = state.character == Character::kSharingan;
     if (!state.override_expression.empty()) {
-        return state.override_expression;
+        if (!sharingan) {
+            return state.override_expression;
+        }
+        const std::string resolved = ResolveOverride(Character::kSharingan, state.override_expression);
+        return resolved.empty() ? std::string(kSharinganDefault) : resolved;
     }
     if (state.gaze != kGazeNone) {
-        return state.gaze < 0 ? kLookLeft : kLookRight;
+        if (state.gaze < 0) {
+            return sharingan ? kSharinganLookLeft : kLookLeft;
+        }
+        return sharingan ? kSharinganLookRight : kLookRight;
     }
     if (state.status == Status::kListening) {
-        return kListening;
+        return sharingan ? kSharinganDefault : kListening;
+    }
+    if (sharingan) {
+        return state.emotion.empty() ? std::string(kSharinganDefault) : SharinganAsset(state.emotion);
     }
     return state.emotion.empty() ? std::string(kDefault) : state.emotion;
 }

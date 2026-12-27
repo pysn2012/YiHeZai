@@ -30,6 +30,7 @@
 
 // 眼睛表情清单：self.eyes.set_expression 的参数说明和出错提示共用。
 // 名字必须与 tools/gen_eyes.py 的情绪表、assets/emotions/<名字>_right.rle 一致。
+// 正常角色只认这 21 个标准情绪；写轮眼角色下的额外取值见 set_expression 工具描述。
 static constexpr char kExpressionHelp[] =
     "neutral 平静, happy 开心, laughing 大笑, sad 难过, angry 生气, crying 大哭, surprised 惊讶, "
     "shocked 震惊, thinking 思考, confused 疑惑, embarrassed 尴尬, kissy 亲亲/飞吻, loving 喜欢, "
@@ -277,13 +278,43 @@ private:
                 return std::string(buffer);
             });
 
+        // 切换角色：正常角色（默认，只保留 21 种情绪）与写轮眼角色（三勾玉打底，
+        // 表情更激进，另可点瞳术表情）。角色只保存在内存里，每次被叫醒复位为正常角色。
+        mcp_server.AddTool(
+            "self.eyes.set_character",
+            "切换机器人的眼睛角色。用户说\"打开写轮眼\"/\"切到写轮眼\"/\"打开写轮眼模式\"时传 sharingan；"
+            "说\"切回正常\"/\"关闭写轮眼\"/\"恢复普通眼睛\"时传 normal。重新叫醒会复位为 normal。\n"
+            "normal：正常角色（默认），只显示 21 种普通情绪表情。\n"
+            "sharingan：写轮眼角色，默认三勾玉写轮眼，表情偏激进；切到该角色后可用 "
+            "self.eyes.set_expression 点 mangekyo（万花筒写轮眼）、eternal_mangekyo（永恒万花筒写轮眼）、"
+            "rinnegan（轮回眼，静止单帧）。",
+            PropertyList({
+                Property("character", kPropertyTypeString),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string character = properties["character"].value<std::string>();
+                for (auto& c : character) {  // 转小写,大小写不敏感
+                    c = (char)tolower((unsigned char)c);
+                }
+                if (!display_->SetCharacter(character)) {
+                    return "不支持的角色：" + character +
+                           "。可用角色：normal（正常角色）、sharingan（写轮眼角色）";
+                }
+                return "眼睛已切换为 " + character + " 角色";
+            });
+
         // 按名字点表情。表情名与 tools/gen_eyes.py 的情绪表、assets/emotions/<名字>_right.rle
-        // 一致，改情绪表时同步修改 kExpressionHelp。
+        // 一致，改表情表时同步修改 kExpressionHelp。
         mcp_server.AddTool(
             "self.eyes.set_expression",
             std::string("让机器人的眼睛显示指定表情。用户点名要某种表情、情绪或眼神时调用，例如\"做一个眨眼的表情\"、"
                         "\"扮个酷\"、\"给我一个飞吻\"。expression 取值：\n") +
-                kExpressionHelp + "\n表情保持 duration_ms 毫秒后自动恢复为默认眼神。",
+                kExpressionHelp +
+                "\nnormal（正常角色）只用以上 21 种情绪；sharingan（写轮眼角色）下这些情绪会显示写轮眼风格（悲伤/哭/喜欢/困等回退三勾玉），"
+                "另可点：furious 暴怒（同生气，写轮眼激进表情）、mangekyo 万花筒写轮眼、"
+                "eternal_mangekyo 永恒万花筒写轮眼、rinnegan 轮回眼（静止单帧）。"
+                "要显示写轮眼或瞳术表情，先用 self.eyes.set_character 切到 sharingan。"
+                "\n表情保持 duration_ms 毫秒后自动恢复为当前角色的默认表情。",
             PropertyList({
                 Property("expression", kPropertyTypeString),
                 Property("duration_ms", kPropertyTypeInteger, 5000, 500, 60000),
@@ -297,7 +328,8 @@ private:
                     c = (char)tolower((unsigned char)c);
                 }
                 if (!display_->SetExpressionOverride(expression, duration_ms)) {
-                    return "不支持的表情：" + expression + "。可用表情：" + kExpressionHelp;
+                    return "不支持的表情：" + expression + "。可用表情：" + kExpressionHelp +
+                           "；写轮眼角色另可用 furious、mangekyo、eternal_mangekyo、rinnegan";
                 }
                 return "眼睛已切换为表情 " + expression + "，保持 " + std::to_string(duration_ms) + " 毫秒";
             });

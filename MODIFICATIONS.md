@@ -72,3 +72,19 @@ MCP 工具、网络与 OTA 逻辑均未改动。
 | `ESP32-S3/main/boards/qlb/yihezai/README.md` | 左右约定改为观众视角的说明；「表情怎么被触发」改写为完整的优先级和状态联动说明；素材数量与状态表情 |
 | `ESP32-S3/main/CMakeLists.txt` | 只更新了素材数量和状态表情的注释，构建逻辑未变 |
 | `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.103` 改为 `2.4.104` |
+
+## v0.5（2026-12-28）
+
+固件版本 `2.4.105`。按项目所有者提供的 7 张参考图加入写轮眼系列素材，并新增“正常角色 / 写轮眼角色”两角色切换：正常角色保持 v0.4 的 21 种情绪 + 3 个状态表情不变；写轮眼角色以三勾玉写轮眼为默认，配少量偏激进的专属表情，并支持临时点名的瞳术表情（万花筒写轮眼、永恒万花筒写轮眼、轮回眼）；每次叫醒（进入“连接中”）先复位为正常角色再触发唤醒应答。机器人控制、音频、网络与 OTA 逻辑均未改动，原有 39 个表情素材和开机默认眼逐字节不变。
+
+| 文件 | 改动 |
+| --- | --- |
+| `ESP32-S3/main/boards/qlb/yihezai/eye_expression.h` | 新增 `Character`（`normal` / `sharingan`，默认 `normal`）、`ParseCharacter`、`CharacterName`、`IsStandardEmotion`、`SharinganAsset`、`ResolveOverride`；`State` 增加 `character` 成员（默认正常角色）。正常角色只接受 21 个标准情绪且 `Select` 结果与 v0.4 逐项一致，拒绝瞳术名、`furious` 和内部素材名；写轮眼角色按 5 组映射 21 个情绪（happy/laughing/funny/silly/winking → `sharingan_happy`，angry/furious → `sharingan_angry`，surprised/shocked → `sharingan_surprised`，其余标准情绪与未知词回退 `sharingan_3tomoe`），聆听中复用 `sharingan_3tomoe`，转向眼神用 `sharingan_look_left` / `sharingan_look_right`；仅写轮眼角色接受 `furious` 与 `mangekyo` / `eternal_mangekyo` / `rinnegan` 临时点名 |
+| `ESP32-S3/main/boards/qlb/yihezai/yihezai_eye_display.h`、`yihezai_eye_display.cc` | 新增 `SetCharacter`（无效角色名拒绝且不改画面；切换成功清空生效中的临时表情、到期时刻与定时器并刷新双眼；已是该角色时不重建、不打断当前显示）；`SetOverrideLocked` 按当前角色经 `ResolveOverride` 解析语义名并校验对应素材存在；`SetStatus` 进入“连接中”时仅当当前为写轮眼角色先复位 `normal` 并清掉临时表情/瞳术及其定时器，再触发唤醒应答（原本正常角色且正显示临时表情时保持 v0.4 行为不抢画面）；`ApplyEmotionEyes` 角色回退链改为“目标素材 → 角色默认（`sharingan_3tomoe` / `neutral`）→ 全局 `neutral` → 保持当前” |
+| `ESP32-S3/main/boards/qlb/yihezai/YiHezai.cc` | 新增 MCP 工具 `self.eyes.set_character`（`character` 取 `normal` / `sharingan`），描述包含语音触发说法、写轮眼角色下的瞳术表情与叫醒复位规则；`kExpressionHelp` 恢复为 21 个标准情绪（不再列任何瞳术名或状态表情）；`self.eyes.set_expression` 描述说明正常角色只认 21 情绪，写轮眼角色下情绪按写轮眼风格显示，另可点 `furious`、`mangekyo`、`eternal_mangekyo`、`rinnegan`，默认保持 5 秒后恢复到当前角色此刻的表情 |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/gen_eyes.py` | `SHARINGAN_STYLES` 精简为 4 个瞳术素材：`sharingan_3tomoe`（18 帧 × 6.67°，120° 周期，1440ms）、`mangekyo`（18 帧 × 3.33°，60° 周期，1440ms）、`eternal_mangekyo`（24 帧 × 5°，120° 周期，1920ms）、`rinnegan`（淡紫灰虹膜、细紫灰外缘、6 重黑色正圆同心环、小瞳孔，静止单帧 80ms，不加扫光/高光）；图案按参考图逐像素测量绘制，保留的 4 个素材图案与动画不变。新增 `SHARINGAN_EXPRESSIONS` 5 个写轮眼专属表情（6 个文件）：`sharingan_happy`（18 帧旋转，眯眼冷笑）、`sharingan_angry`（18 帧旋转，压低压窄的上眼皮 + 强倾斜 + 轻微抖动，左右眼倾斜镜像，输出 `_right` + `_left`）、`sharingan_surprised`（18 帧旋转，睁大眼并略缩虹膜）、`sharingan_look_left` / `sharingan_look_right`（视线 ±0.8，静止单帧，与正常角色转向方向一致）；写轮眼表情只用三勾玉 + 眼部动作，不加大号贴纸；生成后清理 3 个废弃素材及 GIF |
+| `ESP32-S3/main/boards/qlb/yihezai/assets/emotions/*.rle` | 删除不再使用的 `sharingan_1tomoe_right.rle`（306,920）、`sharingan_2tomoe_right.rle`（206,916）、`rinne_sharingan_right.rle`（399,220），释放 913,056 字节；新增 `sharingan_happy_right.rle`（176,156）、`sharingan_angry_right.rle`（182,952）、`sharingan_angry_left.rle`（137,836）、`sharingan_surprised_right.rle`（216,148）、`sharingan_look_left_right.rle`（12,634）、`sharingan_look_right_right.rle`（12,570），6 个共 738,296 字节；保留的 `sharingan_3tomoe_right.rle`（235,252）、`mangekyo_right.rle`（204,120）、`eternal_mangekyo_right.rle`（271,200）、`rinnegan_right.rle`（18,270）逐字节不变。最终共 49 个文件 2,101,892 字节（约 2.10MB） |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/*.gif`、`preview_all.png` | 删除 3 个废弃素材的源 GIF，新增 6 个写轮眼表情源 GIF，刷新总览图 |
+| `ESP32-S3/main/boards/qlb/yihezai/README.md` | 工具表加入 `self.eyes.set_character` 并更新 `self.eyes.set_expression`；目录结构、素材数量与体积更新为 49 个约 2.10MB（2,101,892 字节）；新增「两种角色：正常角色与写轮眼角色」说明映射组、瞳术表情、回退链、图案与旋转；重写「表情怎么被触发」补充按角色校验与唤醒复位顺序；标注固件版本 2.4.105 |
+| `ESP32-S3/main/CMakeLists.txt` | 只更新素材清单、数量与体积注释（49 个约 2.10MB），构建逻辑未变 |
+| `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.104` 改为 `2.4.105` |

@@ -179,6 +179,17 @@ void YiHezaiEyeDisplay::SetStatus(const char* status) {
         // 眼模式：状态字（聆听中/说话中/时钟等）不上屏，只拿"连接中/聆听中"联动表情
         DisplayLockGuard lock(this);
         expression_state_.status = ParseStatus(status);
+        // 每次被叫醒（进入"连接中"）先把角色复位为正常角色，清掉正在显示的临时表情/瞳术。
+        // 必须在唤醒应答之前，保证应答用正常角色的 surprised；本来就是正常角色时不动
+        // 临时表情（保持 v0.4"点了表情正在显示时不抢画面"的行为）。
+        if (expression_state_.status == eye_expression::Status::kConnecting &&
+            expression_state_.character != eye_expression::Character::kNormal) {
+            ESP_LOGI(TAG_EYE, "wake: reset character to normal");
+            expression_state_.character = eye_expression::Character::kNormal;
+            expression_state_.override_expression.clear();
+            override_deadline_us_ = 0;
+            ScheduleExpiry();
+        }
         if (eye_expression::WantsWakeAck(expression_state_)) {
             // 唤醒应答：借临时表情通道愣一下（surprised 素材缺失时下面的 RefreshEyes 照常处理）
             ESP_LOGI(TAG_EYE, "wake ack");
@@ -243,11 +254,42 @@ bool YiHezaiEyeDisplay::SetExpressionOverride(const std::string& expression, int
     return true;
 }
 
+bool YiHezaiEyeDisplay::SetCharacter(const std::string& character) {
+    if (!eye_mode_) {
+        return false;  // 还没进入眼模式（工具此时也不可能被调用到）
+    }
+    eye_expression::Character parsed = eye_expression::Character::kNormal;
+    if (!eye_expression::ParseCharacter(character, &parsed)) {
+        return false;  // 只认 normal / sharingan；无效名字不改画面
+    }
+    DisplayLockGuard lock(this);
+    if (expression_state_.character == parsed) {
+        return true;  // 已经是这个角色：不重建画面，也不打断正在显示的临时表情
+    }
+    if (!expression_state_.override_expression.empty()) {
+        ESP_LOGI(TAG_EYE, "character switch clears expression override '%s'",
+                 expression_state_.override_expression.c_str());
+    }
+    expression_state_.character = parsed;
+    expression_state_.override_expression.clear();
+    override_deadline_us_ = 0;
+    ScheduleExpiry();  // 临时表情清掉了，眼神跟随若还在生效继续按它的截止时刻排
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "character switched to '%s'", eye_expression::CharacterName(parsed));
+    return true;
+}
+
 bool YiHezaiEyeDisplay::SetOverrideLocked(const std::string& expression, int duration_ms) {
-    // 只接受 assets 分区里已有素材的表情名，拼错的请求不改画面，由调用方提示可用表情
+    // 先按当前角色判断这个名字能不能点，再查对应素材是否存在；拼错或当前角色不支持的
+    // 请求不改画面，由调用方提示可用表情。
+    const std::string asset =
+        eye_expression::ResolveOverride(expression_state_.character, expression);
+    if (asset.empty()) {
+        return false;
+    }
     void* data = nullptr;
     size_t size = 0;
-    if (!Assets::GetInstance().GetAssetData(expression + "_right.rle", data, size)) {
+    if (!Assets::GetInstance().GetAssetData(asset + "_right.rle", data, size)) {
         return false;
     }
     expression_state_.override_expression = expression;
@@ -321,21 +363,30 @@ void YiHezaiEyeDisplay::ApplyEmotionEyes(const std::string& emotion) {
     // 主屏用 <情绪>_right.rle（观众视角右边那只眼，内侧在画面左侧）；副屏优先用
     // <情绪>_left.rle——眼皮倾斜、怒气记号、腮红、泪、汗这类有内外侧含义的图案左右眼
     // 不同——没有 _left 时两屏共用。
-    // 未收录的情绪（robot_2/gear/cloud_off 等非 LLM 标准词）回退 neutral；
-    // 连 neutral 都查不到（素材未打包或被服务器 OTA 资产覆盖）则保持当前动画。
-    static const char* kFallback = "neutral";
+    // 回退链：
+    //   正常角色：未收录的情绪（robot_2/gear/cloud_off 等）回退 neutral，neutral 也没有则保持现状；
+    //   写轮眼角色：缺失的写轮眼素材回退三勾玉 sharingan_3tomoe，再缺则回退 neutral，都缺则保持现状。
+    const bool sharingan = expression_state_.character == eye_expression::Character::kSharingan;
+    const char* role_default =
+        sharingan ? eye_expression::kSharinganDefault : eye_expression::kDefault;
     std::string base = emotion;
 
     auto& assets = Assets::GetInstance();
     void* data = nullptr;
     size_t data_size = 0;
     if (!assets.GetAssetData(base + "_right.rle", data, data_size)) {
-        if (base == kFallback) {
-            return;  // neutral 也没有：保持现状（内置默认眼或当前情绪）
+        if (base == role_default && !sharingan) {
+            return;  // 正常角色的 neutral 也没有：保持现状（内置默认眼或当前情绪）
         }
-        base = kFallback;
+        base = role_default;
         if (!assets.GetAssetData(base + "_right.rle", data, data_size)) {
-            return;
+            if (!sharingan) {
+                return;
+            }
+            base = eye_expression::kDefault;
+            if (!assets.GetAssetData(base + "_right.rle", data, data_size)) {
+                return;
+            }
         }
     }
     if (base == current_emotion_) {

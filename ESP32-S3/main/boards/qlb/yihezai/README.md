@@ -4,7 +4,7 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 （含 AEC），UART 对接舵机/轮式从机板，通过 MCP 工具暴露机器人控制与状态查询。
 
 本板卡是仓库里**唯一**的板卡实现，产品总览与构建入口见仓库根目录
-[`README_zh.md`](../../../../README_zh.md)。
+[`README_zh.md`](../../../../README_zh.md)。当前社区版固件 v0.5，版本号 `2.4.105`。
 
 ## 对外能力（MCP 工具）
 
@@ -12,7 +12,8 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | --- | --- |
 | `self.robot.basic_control` | 控制底盘持续动作：`forward` / `backward` / `turn_left` / `turn_right` / `stop`；转向时眼睛看向要转的那一侧（见「表情怎么被触发」） |
 | `self.robot.get_message` | 按需回读从机状态（`status` / `error` / `voltage` / `temperature` / `servo` / `speed` / `battery`，`all` 取全部） |
-| `self.eyes.set_expression` | 让眼睛显示指定表情。`expression` 为 21 个情绪名之一（neutral / happy / laughing / sad / angry / crying / surprised / shocked / thinking / confused / embarrassed / kissy / loving / winking / silly / funny / cool / confident / relaxed / sleepy / delicious），`duration_ms` 为保持的毫秒数（默认 5000，范围 500–60000），到时自动恢复（见「表情怎么被触发」） |
+| `self.eyes.set_character` | 切换眼睛角色。`character` 取 `normal`（正常角色，默认，只显示 21 种普通情绪）或 `sharingan`（写轮眼角色，默认三勾玉写轮眼，表情偏激进，另可点瞳术表情）。切换会清掉正在显示的临时表情并立即按新角色刷新；每次被叫醒会复位为 `normal`（见「表情怎么被触发」） |
+| `self.eyes.set_expression` | 让眼睛显示指定表情。`expression`：`normal` 角色只接受 21 个标准情绪名（neutral / happy / laughing / sad / angry / crying / surprised / shocked / thinking / confused / embarrassed / kissy / loving / winking / silly / funny / cool / confident / relaxed / sleepy / delicious）；`sharingan` 角色下这些情绪按写轮眼风格显示，另接受 `furious`（暴怒，与 angry 共用同一个激进表情）和 3 个瞳术表情 `mangekyo`（万花筒写轮眼）、`eternal_mangekyo`（永恒万花筒写轮眼）、`rinnegan`（轮回眼）。`duration_ms` 为保持的毫秒数（默认 5000，范围 500–60000），到时恢复到当前角色此刻该显示的表情（见「表情怎么被触发」） |
 | `self.display.revive` | 单眼或双眼变黑时重发面板初始化序列并整屏重绘，无需重启设备 |
 
 串口帧协议（`AA 55` 头、命令码、18 字节状态帧、WiFi 信息帧）以
@@ -24,14 +25,14 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | --- | --- |
 | `config.h` | 板级引脚/外设配置（串口、I2S、I2C、双屏 SPI、背光、调试开关） |
 | `YiHezai.cc` | 板级初始化（I2C/SPI/双屏/按键/MCP 工具/UART）与 `DECLARE_BOARD` 注册 |
-| `yihezai_eye_display.*` | 主屏（观众视角右眼）：复用 `SpiLcdDisplay` 框架，开机即进入眼模式（见下），按情绪切换双眼动画；系统通知走眼模式通知条 |
+| `yihezai_eye_display.*` | 主屏（观众视角右眼）：复用 `SpiLcdDisplay` 框架，开机即进入眼模式（见下），按角色/情绪/状态切换双眼动画；系统通知走眼模式通知条 |
 | `secondary_display.*` | 副屏（观众视角左眼）：`lvgl_port_add_disp` 挂第二块屏，播放左眼动画（素材由主屏转发） |
 | `eye_gif.*` | 眼睛动画播放器：PSRAM 双画布 + RLE 解码 + 行级脏刷新 |
-| `eye_expression.h` | 表情选择：根据下发的情绪、临时表情、对话状态和转向眼神决定该显示哪个表情（纯逻辑，可在主机上单元测试） |
+| `eye_expression.h` | 表情选择：根据当前角色、下发的情绪、临时表情、对话状态和转向眼神决定该显示哪个表情素材（纯逻辑，可在主机上单元测试） |
 | `sync_flush.h` / `sync_flush.cc` | 双屏共享 SPI2 的同步 flush 封装：接管 esp_lcd 完成回调，DMA 完成后才放行 LVGL，消除两屏总线事务交错导致的 `spi_hal_setup_trans` assert |
 | `robot_driver.*` | 舵机板 UART 驱动：AA 55 帧协议收发与状态缓存（协议见其头文件注释） |
 | `assets/right_eye.rle` | 开机默认眼（neutral），CMake `EMBED_FILES` 嵌入 app 分区 |
-| `assets/emotions/*.rle` | 21 种情绪和 3 个状态表情（聆听中、看向左/右）的眼动画（39 个文件，约 0.63MB）：打进 assets 分区而非 app 分区（见下） |
+| `assets/emotions/*.rle` | 正常角色 21 种情绪（含 15 个左眼素材）、3 个状态表情（聆听中、看向左/右）与写轮眼角色的 10 个素材（三勾玉写轮眼、万花筒写轮眼、永恒万花筒写轮眼、轮回眼，加 5 个写轮眼专属表情，其中 `sharingan_angry` 另有左眼素材），共 49 个文件，约 2.10MB（2,101,892 字节）：打进 assets 分区而非 app 分区（见下） |
 | `tools/` | 表情生成器 `gen_eyes.py`、转换脚本 `gif_to_rgb565.py`、源 GIF 与预览图 `preview_all.png` |
 
 ## 双眼动画素材管线
@@ -54,7 +55,8 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
   v0.4 改正。）
 - 两只眼分别渲染而不是整图翻转：有内外侧含义的量镜像，视线、星光和高光位置两眼一致。
 - REYE 是 RGB565 游程编码，体积只取决于色块边缘数：素材全部是平涂色块加抗锯齿，
-  内容相同的帧共用一份数据，21 种情绪合计约 0.6MB。
+  内容相同的帧共用一份数据，正常角色 21 种情绪、3 个状态表情和写轮眼角色 10 个素材
+  合计 49 个文件、2,101,892 字节（约 2.10MB）。
 - `assets/right_eye.rle`（开机默认眼）就是 neutral 的主屏素材，由同一次生成写出。
 
 `.rle` 文件格式与转换细节见 `tools/gif_to_rgb565.py` 文件头注释。
@@ -70,10 +72,49 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
   `<情绪>_left.rle`，没有则与主屏共用。左右眼各自独立实例、共用时间线保持同步；
   切换前调 `EyeGif::RebaseTimeline()`，新动画从第 0 帧播起。
 - 文件名即情绪名（与小智服务器 LLM 的标准情绪词表一致：happy/laughing/angry/
-  thinking 等 21 个）。新增或调整表情：改 `gen_eyes.py` 里的情绪定义后重新生成，无需改代码。
-- 回退策略：未收录的情绪（`robot_2`/`gear`/`cloud_off` 等本地词）回退 `neutral`；
-  情绪素材整体缺失（未打包、或被服务器 OTA 资产更新覆盖掉 assets 分区）时保持
-  当前动画不变，内置默认眼仍可正常播放（`EMBED_FILES` 与 assets 分区互为兜底）。
+  thinking 等 21 个），正常角色下的行为与 v0.4 完全一致。
+
+### 两种角色：正常角色与写轮眼角色
+
+`self.eyes.set_character` 切换角色（默认 `normal`）。角色只保存在内存里，每次被叫醒
+（进入"连接中"）先把角色复位为 `normal` 再触发唤醒应答，见「表情怎么被触发」。
+
+- **正常角色（normal）**：`self.eyes.set_expression` 只接受 21 个标准情绪名；
+  `sharingan_3tomoe` 等内部素材名、三种瞳术名（`mangekyo` / `eternal_mangekyo` /
+  `rinnegan`）和 `furious` 一律拒绝。
+- **写轮眼角色（sharingan）**：以三勾玉写轮眼 `sharingan_3tomoe` 为默认表情（聆听中
+  也复用它），情绪只做偏激进的五组映射，其余全部回退三勾玉：
+  - `happy` / `laughing` / `funny` / `silly` / `winking` → `sharingan_happy`（眯眼冷笑，
+    三勾玉仍可见并旋转）
+  - `angry` / `furious` → `sharingan_angry`（压低的窄眼配强烈上挑倾斜、轻微抖动；
+    左右眼倾斜相反，有 `_right` 和 `_left` 两份素材）
+  - `surprised` / `shocked` → `sharingan_surprised`（睁大眼、虹膜略缩，三勾玉旋转）
+  - 转向眼神 → `sharingan_look_left` / `sharingan_look_right`（视线大幅偏过去并停住，
+    静止单帧）
+  - 其余标准情绪（neutral / relaxed / cool / confident / thinking / confused /
+    embarrassed / sad / crying / sleepy / loving / kissy / delicious）与未知词 →
+    回退 `sharingan_3tomoe`。不做伤心、哭、喜欢、困等专属素材，也不加腮红、泪、汗、
+    爱心、Z、怒气之类贴纸，只做眼部变化。
+- **瞳术表情**（仅写轮眼角色可点名）：`mangekyo`（万花筒写轮眼）、`eternal_mangekyo`
+  （永恒万花筒写轮眼）、`rinnegan`（轮回眼）。它们作为临时表情，默认保持 5 秒后自动
+  回到写轮眼当前表情；`furious` 在写轮眼角色下也可点名，显示与 angry 相同的
+  `sharingan_angry`。
+- **图案与旋转**：保留 4 个瞳术素材，按项目所有者提供的 7 张参考图绘制。
+  - `sharingan_3tomoe`：红色虹膜配 3 个勾玉、暗红细环和黑色瞳孔；18 帧 × 6.67°
+    （覆盖 120° 对称周期，80ms/帧，一圈 1440ms）。
+  - `mangekyo`：黑色底上的红色六芒星、波浪黑环和花瓣黑弧；18 帧 × 3.33°
+    （60° 周期，一圈 1440ms）。
+  - `eternal_mangekyo`：在万花筒上叠三刃黑色手里剑和红色圆心；24 帧 × 5°
+    （120° 周期，一圈 1920ms）。
+  - `rinnegan`：淡紫灰虹膜 + 细紫灰外缘 + 六重黑色正圆同心环 + 小瞳孔；静止单帧
+    （80ms/帧），不旋转、不加任何光效。
+  旋转素材的最后一帧再转一步正好回到第一帧，循环无缝；这些素材两眼画面相同，只用
+  `_right` 素材；只有 `sharingan_angry` 因眼皮倾斜左右眼不同而另有 `_left`。写轮眼红、
+  轮回眼紫等专用色只进写轮眼/瞳术素材的调色板，普通情绪素材不受影响。
+- **回退策略**：正常角色未收录的情绪（`robot_2`/`gear`/`cloud_off` 等本地词）回退
+  `neutral`；写轮眼角色缺失的写轮眼素材先回退 `sharingan_3tomoe`，再缺回退 `neutral`；
+  仍然缺失（未打包、或被服务器 OTA 资产更新覆盖掉 assets 分区）时保持当前动画不变，
+  内置默认眼仍可正常播放（`EMBED_FILES` 与 assets 分区互为兜底）。
 
 ### 表情怎么被触发
 
@@ -82,23 +123,35 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
 
 1. **临时表情**：MCP 工具 `self.eyes.set_expression`（`YiHezai.cc`）调用
    `YiHezaiEyeDisplay::SetExpressionOverride`，立即切到指定表情并保持 `duration_ms` 毫秒。
-   生效期间其他输入都不改变画面，到时回到此刻该显示的表情；再点一个表情会替换并重新计时。
-   表情名大小写不敏感；拼错时工具返回可用表情清单，画面不变。唤醒应答也走这条通道。
+   生效期间其他输入都不改变画面，到时回到当前角色此刻该显示的表情；再点一个表情会替换并
+   重新计时。表情名大小写不敏感；写轮眼角色的瞳术表情默认保持 5 秒（`duration_ms`
+   默认值）。取值按角色校验：正常角色只认 21 个标准情绪名；写轮眼角色认 21 个情绪名
+   （按写轮眼风格映射，其中三种核心情绪外其余回退三勾玉）、`furious` 和三种瞳术表情。
+   名字不在当前角色允许范围、对应素材缺失或拼错时工具返回可用表情清单，画面不变。
+   切换角色会清掉正在显示的临时表情和它的定时器。唤醒应答也走这条通道。
 2. **眼神跟随**：`basic_control` 执行 `turn_left` / `turn_right` 后，眼睛看向机器人要转的
    那一侧（`SetMotionGaze`，方向与动作名一致：`look_left` = 机器人自己的左侧），收到 `stop`、
-   前进后退或 10 秒内没有后续命令时回正。`basic_control` 只发一帧串口命令，固件不知道动作
-   何时结束，所以只能按命令触发加超时。
-3. **聆听中**：设备在听用户说话时（状态机下发"聆听中"）显示 `listening`——睁大眼睛专注地
-   看着对方。说话、待命时不起作用。
-4. **下发的情绪**：大模型回复时下发情绪词，`SetEmotion` 收到后切换双眼；状态机每次切换
-   状态会重发 `neutral`。没有情绪时显示 `neutral`。
+   前进后退或 10 秒内没有后续命令时回正。正常角色显示 `look_left` / `look_right`，写轮眼
+   角色显示 `sharingan_look_left` / `sharingan_look_right`。`basic_control` 只发一帧串口
+   命令，固件不知道动作何时结束，所以只能按命令触发加超时。
+3. **聆听中**：设备在听用户说话时（状态机下发"聆听中"）显示专注看对方的表情：正常角色
+   是 `listening`，写轮眼角色复用默认三勾玉 `sharingan_3tomoe`。说话、待命时不起作用。
+4. **下发的情绪**：大模型回复时下发情绪词，`SetEmotion` 收到后按当前角色映射并切换双眼；
+   状态机每次切换状态会重发 `neutral`。正常角色未收录的情绪回退 `neutral`，写轮眼角色
+   按上面五组映射，其余和未知情绪回退 `sharingan_3tomoe`。
 
-**唤醒应答**：状态机进入"连接中"（被叫醒、按键或手动开始聆听）时，眼睛先愣一下
-（`surprised`，0.5 秒）再进入聆听；如果此时正有点的表情在显示，则不抢它的画面。
+**唤醒应答**：状态机进入"连接中"（被叫醒、按键或手动开始聆听）时：
 
-**新增或改名表情**：改 `tools/gen_eyes.py` 的表情表并重新生成素材，同时修改 `YiHezai.cc`
-里的 `kExpressionHelp`（工具描述和出错提示用的清单）；状态表情的名字要与 `eye_expression.h`
-一致。
+- 当前是写轮眼角色：先把角色复位为 `normal`，清掉正在显示的临时表情（含瞳术）及其定时器，
+  再触发唤醒应答——正常角色的 `surprised`（0.5 秒），随后进入正常角色聆听中。
+- 当前本来就是正常角色：若此时正有临时表情在显示，则不抢它的画面（保持 v0.4 行为）；
+  否则同样先愣一下（`surprised`，0.5 秒）再进入聆听。
+
+**新增或改名表情**：改 `tools/gen_eyes.py` 的表情表（`EXPRESSIONS` 情绪、
+`STATE_EXPRESSIONS` 状态表情、`SHARINGAN_STYLES` 写轮眼基础瞳术素材、
+`SHARINGAN_EXPRESSIONS` 写轮眼专属表情）并重新生成素材。正常角色的 21 个情绪名同时写在
+`YiHezai.cc` 的 `kExpressionHelp`（工具描述和出错提示共用）；状态表情名、写轮眼素材名和
+情绪映射在 `eye_expression.h`，增删或改名时两处和工具描述要同步修改。
 
 ## 开机即眼（眼模式）
 
