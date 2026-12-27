@@ -241,8 +241,9 @@ bool YiHezaiEyeDisplay::SetExpressionOverride(const std::string& expression, int
 void YiHezaiEyeDisplay::ApplyEmotionEyes(const std::string& emotion) {
     // 文件名即情绪名：assets 分区 emotions 打包的 .rle（见 main/CMakeLists.txt 的
     // DEFAULT_ASSETS_EXTRA_FILES），由 tools/gen_eyes.py 生成。
-    // 主屏用 <情绪>_right.rle（机器人的右眼）；副屏优先用 <情绪>_left.rle——眼皮倾斜、
-    // 怒气记号、腮红、泪、汗这类有内外侧含义的图案左右眼不同——没有 _left 时两屏共用。
+    // 主屏用 <情绪>_right.rle（观众视角右边那只眼，内侧在画面左侧）；副屏优先用
+    // <情绪>_left.rle——眼皮倾斜、怒气记号、腮红、泪、汗这类有内外侧含义的图案左右眼
+    // 不同——没有 _left 时两屏共用。
     // 未收录的情绪（robot_2/gear/cloud_off 等非 LLM 标准词）回退 neutral；
     // 连 neutral 都查不到（素材未打包或被服务器 OTA 资产覆盖）则保持当前动画。
     static const char* kFallback = "neutral";

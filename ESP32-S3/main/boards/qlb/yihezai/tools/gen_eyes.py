@@ -11,15 +11,15 @@
 免得改了情绪表之后旧素材还留在目录里被打进固件。
 
 产物与命名（固件按文件名查找素材，见 yihezai_eye_display.cc 的 ApplyEmotionEyes）：
-  <情绪>_right.rle   主屏（机器人的右眼）必用；沿用厂商约定：内侧在画面右侧
-  <情绪>_left.rle    副屏（机器人的左眼）；仅"非对称"情绪才有，没有时副屏用 _right
+  <情绪>_right.rle   主屏必用（厂商注释里的"右眼"），也是预览图里观众视角右边的那只眼
+  <情绪>_left.rle    副屏（"左眼"）；仅"两眼画面不同"的情绪才有，没有时副屏用 _right
   right_eye.rle      开机默认眼（neutral），嵌在 app 里，由 CMake 的 EMBED_FILES 引用
 
-情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里（YiHezai.cc 的
-kExpressionHelp），增删或改名情绪时要同步修改那里。
-
-左右约定：眼睛按机器人自身的左右命名（与厂商旧素材 angry_left/angry_right 一致）：
-机器人的右眼在观众视角的左边，内侧（鼻侧）在画面右侧；左眼相反。
+左右约定（v0.3 按真机实测修正）：主屏（加载 _right 素材）上，画面的左侧朝向另一只眼，
+外侧在画面右侧；副屏（_left）相反。也就是站在机器人正前方看，_right 是右边那只眼、
+_left 是左边那只眼，与厂商对屏幕的叫法一致。注意这不是机器人自身的左右。
+v0.2 曾按"主屏是机器人的右眼、内侧在画面右侧"去画，结果两眼的内外侧整体画反：
+斗鸡眼变成往外看，困的 Z 出现在两眼之间。
 
 原理与约束：
   - 画面 240x240，圆屏可见半径 120；每帧间隔按固件下限 80ms 制作（config.h 的
@@ -32,6 +32,8 @@ kExpressionHelp），增删或改名情绪时要同步修改那里。
     视线、星光、整眼抖动是画面方向，两眼保持一致（光源方向相同、看向同一处），
     高光位置也不镜像。
   - 素材名最长 31 字节（固件的资产表字段宽度），情绪名不要超过 20 个字符。
+  - 情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里（YiHezai.cc 的
+    kExpressionHelp），增删或改名情绪时要同步修改那里。
 """
 
 import argparse
@@ -118,10 +120,10 @@ class Pose:
 @dataclass
 class Expression:
     name: str                 # 情绪名 = 素材文件名前缀（小智服务端下发的情绪词）
-    frames: list              # 每项是 Pose（两眼镜像）或 (Pose, Pose) = (右眼, 左眼)
+    frames: list              # 每项是 Pose（两眼镜像）或 (Pose, Pose) = (主屏姿态, 副屏姿态)
 
     def poses(self):
-        """展开成 [(右眼姿态, 左眼姿态)]。"""
+        """展开成 [(主屏姿态, 副屏姿态)]。"""
         return [(f, f) if isinstance(f, Pose) else tuple(f) for f in self.frames]
 
 
@@ -427,7 +429,7 @@ def _thinking():
 
 
 def _confused():
-    """疑惑：一只眼瞪大、一只眼眯起，外侧冒一滴汗。右眼与左眼不同。"""
+    """疑惑：一只眼瞪大、一只眼眯起，外侧冒一滴汗。两眼画面不同。"""
     def pair(sweat):
         return (Pose(open=0.98, pupil_scale=0.8, sweat=sweat), Pose(open=0.42, tilt=0.45, gaze_x=0.2))
     seq = []
@@ -488,10 +490,10 @@ def _delicious():
 
 
 def _silly():
-    """搞怪：斗鸡眼，两眼瞳孔一大一小，晃来晃去。右眼与左眼不同。"""
+    """搞怪：斗鸡眼，两眼瞳孔一大一小，晃来晃去。两眼画面不同。"""
     def pair(w):
-        # 两眼都看向内侧：右眼的内侧在画面右侧，左眼的内侧在画面左侧
-        return (Pose(open=0.86, gaze_x=0.55 + w, pupil_scale=1.05), Pose(open=0.86, gaze_x=-(0.55 - w), pupil_scale=0.55))
+        # 两眼都看向中间：主屏（观众视角右边那只眼）的内侧在画面左侧，副屏的内侧在画面右侧
+        return (Pose(open=0.86, gaze_x=-(0.55 + w), pupil_scale=1.05), Pose(open=0.86, gaze_x=0.55 - w, pupil_scale=0.55))
     seq = []
     for w in (0.0, 0.08, 0.0, -0.08):
         seq += _hold(pair(w), 3)
@@ -499,14 +501,14 @@ def _silly():
 
 
 def _funny():
-    """滑稽：一只眼瞪大冒星星，一只眼笑成缝。右眼与左眼不同。"""
+    """滑稽：一只眼瞪大冒星星，一只眼笑成缝。两眼画面不同。"""
     a = (Pose(open=1.0, pupil="star", pupil_scale=1.0), Pose(open=0.34, squint=0.42))
     b = (Pose(open=1.0, pupil="star", pupil_scale=0.8), Pose(open=0.30, squint=0.42))
     return _hold(a, 3) + _hold(b, 3) + _hold(a, 3) + _hold(b, 3)
 
 
 def _winking():
-    """眨眼：两眼睁着，左眼快速眨一下，稍停再来一次。右眼与左眼不同。"""
+    """眨眼：两眼睁着，观众视角左边那只眼快速眨一下，稍停再来一次。两眼画面不同。"""
     open_eye, shut = Pose(), Pose(open=0.0)
     half = replace(open_eye, open=0.5)
     wink = _hold((open_eye, half), 1) + _hold((open_eye, shut), 1) + _hold((open_eye, half), 1)
@@ -587,10 +589,10 @@ def render_expression(expr: Expression, aa: bool = True):
     frames：[(主屏画面, 副屏画面, 每帧停留 ms)]，即 [(_right 素材, _left 素材, ms)]。
     needs_left：两眼画面是否存在差异（眼皮倾斜、腮红、泪、汗、Z 这类有内外侧含义的东西
     都会造成差异）。有差异才需要 _left 素材；完全一致时副屏直接用 _right，不浪费空间。
-    side=+1 画右眼（内侧在右），side=-1 画左眼。
+    主屏（_right）是观众视角右边那只眼，内侧在画面左侧，所以用 side=-1 画；副屏用 side=+1。
     """
-    main = [render_eye(r, side=1, aa=aa) for r, _ in expr.poses()]
-    other = [render_eye(l, side=-1, aa=aa) for _, l in expr.poses()]
+    main = [render_eye(r, side=-1, aa=aa) for r, _ in expr.poses()]
+    other = [render_eye(l, side=1, aa=aa) for _, l in expr.poses()]
     needs_left = any(a.tobytes() != b.tobytes() for a, b in zip(main, other))
     secondary = other if needs_left else main
     return list(zip(main, secondary, [FRAME_MS] * len(main))), needs_left
@@ -623,14 +625,14 @@ def clean_stale(gif_dir: Path, rle_dir: Path, keep: set) -> int:
 def build_previews(rendered: dict, out_dir: Path, tag: str = "", keyframes: bool = False) -> None:
     """rendered: {情绪名: [(主屏, 副屏, ms), ...]}。生成总览图，按需再生成关键帧图。
 
-    预览按观众视角排列：机器人的右眼（主屏素材）在左边，左眼（副屏素材）在右边。
+    预览按观众视角排列：副屏素材（_left）在左边，主屏素材（_right）在右边。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     f_title, f_label = _font(26), _font(19)
     pad, head, label_h = 20, 92, 34
     cell_w, cell_h = SIZE * 2 + 24, SIZE + label_h
     names = list(rendered)
-    pair_of = lambda main, secondary: _pair(main, secondary)   # (观众左, 观众右)
+    pair_of = lambda main, secondary: _pair(secondary, main)   # (观众左, 观众右)
     shared = {name for name in names if all(m.tobytes() == s.tobytes() for m, s, _ in rendered[name])}
 
     # ---- 总览图：每种情绪一格，取第 0 帧（静帧）
