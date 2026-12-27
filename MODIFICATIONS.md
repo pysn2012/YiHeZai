@@ -41,3 +41,17 @@ MCP 工具、网络与 OTA 逻辑均未改动。
 | `ESP32-S3/main/boards/qlb/yihezai/secondary_display.h`、`secondary_display.cc`、`ESP32-S3/main/CMakeLists.txt` | 只更新了素材来源的注释，代码和构建逻辑未变 |
 | `ESP32-S3/main/boards/qlb/yihezai/README.md` | 更新过时描述：素材管线、情绪素材、眼模式（原“两阶段显示”一节）、共享时间线调度 |
 | `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.101` 改为 `2.4.102` |
+
+## v0.3（2026-12-27）
+
+固件版本 `2.4.103`。新增按名字点表情的 MCP 工具 `self.eyes.set_expression`。表情素材、
+机器人控制、音频、网络与 OTA 逻辑均未改动。
+
+| 文件 | 改动 |
+| --- | --- |
+| `ESP32-S3/main/boards/qlb/yihezai/eye_expression.h` | 新增。表情选择的纯逻辑（临时表情优先于下发的情绪），不依赖 ESP-IDF |
+| `ESP32-S3/main/boards/qlb/yihezai/yihezai_eye_display.h`、`yihezai_eye_display.cc` | 新增临时表情机制 `SetExpressionOverride`（立即切换、保持指定毫秒数、到时恢复，期间下发情绪不打断）；`SetEmotion` 改为记录情绪后统一由 `RefreshEyes` 决定显示；新增一个到时清除用的 `esp_timer` |
+| `ESP32-S3/main/boards/qlb/yihezai/YiHezai.cc` | 新增 MCP 工具 `self.eyes.set_expression`（参数 `expression`、`duration_ms`）及表情清单 `kExpressionHelp` |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/gen_eyes.py` | 只在文件头注释里加了一句：改情绪表时要同步修改 `YiHezai.cc` 的 `kExpressionHelp` |
+| `ESP32-S3/main/boards/qlb/yihezai/README.md` | 工具表加入新工具；目录结构加入 `eye_expression.h`；新增「表情怎么被触发」一节 |
+| `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.102` 改为 `2.4.103` |

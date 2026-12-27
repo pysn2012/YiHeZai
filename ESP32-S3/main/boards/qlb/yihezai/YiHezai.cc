@@ -28,6 +28,14 @@
 
 #define TAG "yi_he_zai"
 
+// 眼睛表情清单：self.eyes.set_expression 的参数说明和出错提示共用。
+// 名字必须与 tools/gen_eyes.py 的情绪表、assets/emotions/<名字>_right.rle 一致。
+static constexpr char kExpressionHelp[] =
+    "neutral 平静, happy 开心, laughing 大笑, sad 难过, angry 生气, crying 大哭, surprised 惊讶, "
+    "shocked 震惊, thinking 思考, confused 疑惑, embarrassed 尴尬, kissy 亲亲/飞吻, loving 喜欢, "
+    "winking 眨一只眼, silly 搞怪/斗鸡眼, funny 滑稽, cool 酷, confident 得意, relaxed 放松, "
+    "sleepy 困, delicious 美味";
+
 class YiHezai : public WifiBoard {
 private:
     i2c_master_bus_handle_t codec_i2c_bus_;
@@ -262,6 +270,31 @@ private:
                 // 返回的中文自然语言会作为工具结果发送给大模型,
                 // 小智最终以语音形式向用户播报该状态信息
                 return std::string(buffer);
+            });
+
+        // 按名字点表情。表情名与 tools/gen_eyes.py 的情绪表、assets/emotions/<名字>_right.rle
+        // 一致，改情绪表时同步修改 kExpressionHelp。
+        mcp_server.AddTool(
+            "self.eyes.set_expression",
+            std::string("让机器人的眼睛显示指定表情。用户点名要某种表情、情绪或眼神时调用，例如\"做一个眨眼的表情\"、"
+                        "\"扮个酷\"、\"给我一个飞吻\"。expression 取值：\n") +
+                kExpressionHelp + "\n表情保持 duration_ms 毫秒后自动恢复为默认眼神。",
+            PropertyList({
+                Property("expression", kPropertyTypeString),
+                Property("duration_ms", kPropertyTypeInteger, 5000, 500, 60000),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                // 必填项缺失、数值超出范围的情况由 MCP 层校验并直接报错，到这里参数一定合法
+                std::string expression = properties["expression"].value<std::string>();
+                const int duration_ms = properties["duration_ms"].value<int>();
+                // 转小写,大小写不敏感(表情名都是小写)
+                for (auto& c : expression) {
+                    c = (char)tolower((unsigned char)c);
+                }
+                if (!display_->SetExpressionOverride(expression, duration_ms)) {
+                    return "不支持的表情：" + expression + "。可用表情：" + kExpressionHelp;
+                }
+                return "眼睛已切换为表情 " + expression + "，保持 " + std::to_string(duration_ms) + " 毫秒";
             });
 
         // 眼睛屏黑屏自愈：进入待命一段时间后单眼可能被杂散 DISPOFF/SLPIN 或电源

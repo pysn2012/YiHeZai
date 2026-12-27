@@ -2,9 +2,11 @@
 #define YIHEZAI_EYE_DISPLAY_H
 
 #include "display/lcd_display.h"
+#include "eye_expression.h"
 #include "eye_gif.h"
 
 #include <esp_timer.h>
+#include <cstdint>
 #include <string>
 
 class SecondaryDisplay;  // 前向声明，实现里 include
@@ -23,6 +25,8 @@ class SecondaryDisplay;  // 前向声明，实现里 include
  *   - SetChatMessage(role="system")（Application::Alert 的消息通道）→ 持久显示
  *   - SetStatus("待命")（DismissAlert）或任一对话消息到达 → 清除
  * 普通状态字（聆听中/说话中）与对话字幕不上屏；SetEmotion 按情绪词切双眼 GIF。
+ * 临时表情（SetExpressionOverride，MCP 工具 self.eyes.set_expression 用）优先于下发
+ * 的情绪，到时自动恢复；该显示哪个表情由 eye_expression.h 决定。
  */
 class YiHezaiEyeDisplay : public SpiLcdDisplay {
 public:
@@ -44,9 +48,18 @@ public:
     // 用于面板被杂散 DISPOFF/SLPIN 或电源毛刺内部复位后的人工/自愈恢复。
     void RevivePanel();
 
+    // 临时指定表情（主线程调用，例如 MCP 工具回调）：立即切到 expression 并保持
+    // duration_ms 毫秒（<=0 则一直保持到被替换），期间下发的情绪不打断它，到时回到
+    // 当前情绪。expression 必须是 assets 分区里已有素材的表情名（<expression>_right.rle），
+    // 否则返回 false 且不改变显示。
+    bool SetExpressionOverride(const std::string& expression, int duration_ms);
+
 private:
     // 隐藏 chrome、铺底色、启动右眼 GIF、建眼模式通知条，并带动副屏同步切换
     void EnterEyeMode();
+
+    // 按 expression_state_ 算出该显示的表情并应用（需已持锁）
+    void RefreshEyes();
 
     // 情绪 -> 双眼动画切换（需已持锁）：按文件名查 assets 分区的
     // emotions/<情绪>_right|_left.rle，未收录情绪回退 neutral，查不到则保持现状
@@ -60,8 +73,11 @@ private:
     SecondaryDisplay* secondary_ = nullptr;
     bool eye_mode_ = false;  // 一次性闩锁：进入眼睛模式后不再回退
     std::string current_emotion_;  // 当前播放的情绪（去重，避免重复重建画布）
+    eye_expression::State expression_state_;  // 下发的情绪 + 临时表情；仅持锁访问
+    int64_t override_deadline_us_ = 0;        // 临时表情的截止时刻（esp_timer 时间）；仅持锁访问
     lv_obj_t* eye_notification_ = nullptr;      // 挂 screen 的独立通知条
     esp_timer_handle_t eye_notif_timer_ = nullptr;  // 通知自动隐藏定时器
+    esp_timer_handle_t override_timer_ = nullptr;   // 临时表情到时清除的定时器
 };
 
 #endif  // YIHEZAI_EYE_DISPLAY_H

@@ -11,6 +11,7 @@
 #include <esp_timer.h>
 
 #include <cstring>
+#include <limits>
 
 static const char* TAG_EYE = "YiHezaiEye";
 
@@ -105,6 +106,28 @@ void YiHezaiEyeDisplay::EnterEyeMode() {
             .skip_unhandled_events = false,
         };
         ESP_ERROR_CHECK(esp_timer_create(&notif_timer_args, &eye_notif_timer_));
+
+        // 临时表情到时清除：回到当前情绪。回调在 esp_timer 任务里，同样自行持锁。
+        esp_timer_create_args_t override_timer_args = {
+            .callback =
+                [](void* arg) {
+                    auto* self = static_cast<YiHezaiEyeDisplay*>(arg);
+                    DisplayLockGuard lock(self);
+                    // 定时器到点后、拿到锁之前，可能已被新的临时表情重新计时：以截止时刻为准
+                    if (esp_timer_get_time() < self->override_deadline_us_) {
+                        return;
+                    }
+                    ESP_LOGI(TAG_EYE, "expression override '%s' ended",
+                             self->expression_state_.override_expression.c_str());
+                    self->expression_state_.override_expression.clear();
+                    self->RefreshEyes();
+                },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "eye_override",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&override_timer_args, &override_timer_));
     }
 
     // 副屏同步切左眼（副屏 EnterEyeMode 自行持锁，与本屏共用全局递归锁）
@@ -171,16 +194,48 @@ void YiHezaiEyeDisplay::SetChatMessage(const char* role, const char* content) {
 
 void YiHezaiEyeDisplay::SetEmotion(const char* emotion) {
     if (eye_mode_) {
-        // 眼睛模式：按情绪切换双眼动画（LLM 下发的 21 个标准情绪词各自对应一组
-        // GIF），当前情绪同时写到调试覆盖层（与实测 FPS 同屏显示）。
+        // 眼睛模式：记下情绪词，由 RefreshEyes 决定双眼动画（LLM 下发的 21 个标准
+        // 情绪词各自对应一组素材；临时表情生效期间下发情绪不会改变画面）。
         ESP_LOGI(TAG_EYE, "emotion=%s", emotion ? emotion : "(null)");
-        DisplayLockGuard lock(this);  // status_/眼睛切换均需持锁
-        eye_gif_.SetStatusText(emotion ? emotion : "");
-        ApplyEmotionEyes(emotion ? emotion : "");
+        DisplayLockGuard lock(this);  // expression_state_/眼睛切换均需持锁
+        expression_state_.emotion = emotion ? emotion : "";
+        RefreshEyes();
         return;
     }
     // 阶段一走原生表现：开机 robot_2 logo、配网 gear、资源下载 cloud_download 等
     LcdDisplay::SetEmotion(emotion);
+}
+
+void YiHezaiEyeDisplay::RefreshEyes() {
+    const std::string target = eye_expression::Select(expression_state_);
+    eye_gif_.SetStatusText(target);  // 调试覆盖层里显示的也是实际播放的表情
+    ApplyEmotionEyes(target);
+}
+
+bool YiHezaiEyeDisplay::SetExpressionOverride(const std::string& expression, int duration_ms) {
+    if (!eye_mode_) {
+        return false;  // 还没进入眼模式（工具此时也不可能被调用到）
+    }
+    DisplayLockGuard lock(this);
+    // 只接受 assets 分区里已有素材的表情名，拼错的请求不改画面，由调用方提示可用表情
+    void* data = nullptr;
+    size_t size = 0;
+    if (!Assets::GetInstance().GetAssetData(expression + "_right.rle", data, size)) {
+        return false;
+    }
+    expression_state_.override_expression = expression;
+    override_deadline_us_ =
+        duration_ms > 0 ? esp_timer_get_time() + static_cast<int64_t>(duration_ms) * 1000
+                        : (std::numeric_limits<int64_t>::max)();
+    if (override_timer_ != nullptr) {
+        esp_timer_stop(override_timer_);  // 重新计时；尚未启动时返回错误码，忽略
+        if (duration_ms > 0) {
+            esp_timer_start_once(override_timer_, static_cast<uint64_t>(duration_ms) * 1000);
+        }
+    }
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "expression override '%s' for %d ms", expression.c_str(), duration_ms);
+    return true;
 }
 
 void YiHezaiEyeDisplay::ApplyEmotionEyes(const std::string& emotion) {

@@ -15,6 +15,9 @@
   <情绪>_left.rle    副屏（机器人的左眼）；仅"非对称"情绪才有，没有时副屏用 _right
   right_eye.rle      开机默认眼（neutral），嵌在 app 里，由 CMake 的 EMBED_FILES 引用
 
+情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里（YiHezai.cc 的
+kExpressionHelp），增删或改名情绪时要同步修改那里。
+
 左右约定：眼睛按机器人自身的左右命名（与厂商旧素材 angry_left/angry_right 一致）：
 机器人的右眼在观众视角的左边，内侧（鼻侧）在画面右侧；左眼相反。
 

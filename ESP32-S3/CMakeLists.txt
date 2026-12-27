@@ -10,5 +10,5 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
 
 # 社区修改版版本号：从 2.4.101 起编号，与官方 2.4.x 区分（见仓库根目录 MODIFICATIONS.md）
-set(PROJECT_VER "2.4.102")
+set(PROJECT_VER "2.4.103")
 project(YiHeZai)

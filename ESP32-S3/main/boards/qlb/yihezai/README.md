@@ -12,6 +12,7 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | --- | --- |
 | `self.robot.basic_control` | 控制底盘持续动作：`forward` / `backward` / `turn_left` / `turn_right` / `stop` |
 | `self.robot.get_message` | 按需回读从机状态（`status` / `error` / `voltage` / `temperature` / `servo` / `speed` / `battery`，`all` 取全部） |
+| `self.eyes.set_expression` | 让眼睛显示指定表情。`expression` 为 21 个情绪名之一（neutral / happy / laughing / sad / angry / crying / surprised / shocked / thinking / confused / embarrassed / kissy / loving / winking / silly / funny / cool / confident / relaxed / sleepy / delicious），`duration_ms` 为保持的毫秒数（默认 5000，范围 500–60000），到时自动恢复（见「表情怎么被触发」） |
 | `self.display.revive` | 单眼或双眼变黑时重发面板初始化序列并整屏重绘，无需重启设备 |
 
 串口帧协议（`AA 55` 头、命令码、18 字节状态帧、WiFi 信息帧）以
@@ -26,6 +27,7 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | `yihezai_eye_display.*` | 主屏（右眼）：复用 `SpiLcdDisplay` 框架，开机即进入眼模式（见下），按情绪切换双眼动画；系统通知走眼模式通知条 |
 | `secondary_display.*` | 副屏（左眼）：`lvgl_port_add_disp` 挂第二块屏，播放左眼动画（素材由主屏转发） |
 | `eye_gif.*` | 眼睛动画播放器：PSRAM 双画布 + RLE 解码 + 行级脏刷新 |
+| `eye_expression.h` | 表情选择：根据下发的情绪和临时表情决定该显示哪个表情（纯逻辑，可在主机上单元测试） |
 | `sync_flush.h` / `sync_flush.cc` | 双屏共享 SPI2 的同步 flush 封装：接管 esp_lcd 完成回调，DMA 完成后才放行 LVGL，消除两屏总线事务交错导致的 `spi_hal_setup_trans` assert |
 | `robot_driver.*` | 舵机板 UART 驱动：AA 55 帧协议收发与状态缓存（协议见其头文件注释） |
 | `assets/right_eye.rle` | 开机默认眼（neutral），CMake `EMBED_FILES` 嵌入 app 分区 |
@@ -69,6 +71,19 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
 - 回退策略：未收录的情绪（`robot_2`/`gear`/`cloud_off` 等本地词）回退 `neutral`；
   情绪素材整体缺失（未打包、或被服务器 OTA 资产更新覆盖掉 assets 分区）时保持
   当前动画不变，内置默认眼仍可正常播放（`EMBED_FILES` 与 assets 分区互为兜底）。
+
+### 表情怎么被触发
+
+- **服务端情绪词**（默认路径）：大模型回复时下发情绪词，`SetEmotion` 收到后切换双眼；
+  状态机每次切换状态会重发 `neutral`。
+- **点表情**：MCP 工具 `self.eyes.set_expression`（`YiHezai.cc`）调用
+  `YiHezaiEyeDisplay::SetExpressionOverride`，立即切到指定表情并保持 `duration_ms` 毫秒。
+  生效期间下发情绪不改变画面，到时回到这期间最新一次下发的情绪；再点一个表情会替换并重新计时。
+  表情名大小写不敏感；拼错时工具返回可用表情清单，画面不变。
+
+该显示哪个表情由 `eye_expression.h` 决定（临时表情优先），显示类只负责把结果喂给
+`ApplyEmotionEyes`。**新增或改名表情**：改 `tools/gen_eyes.py` 的情绪表并重新生成素材，
+同时修改 `YiHezai.cc` 里的 `kExpressionHelp`（工具描述和出错提示用的清单）。
 
 ## 开机即眼（眼模式）
 
