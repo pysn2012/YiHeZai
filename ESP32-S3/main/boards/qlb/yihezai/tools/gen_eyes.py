@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""易盒崽眼睛表情生成器：渲染正常角色的 21 种情绪 + 3 个状态联动表情，以及写轮眼角色的三勾玉打底、万花筒/永恒万花筒/轮回眼三种瞳术素材和 5 个写轮眼专属表情（sharingan_happy/angry/surprised/look_left/look_right），并转换成固件播放器用的 REYE 素材。
+"""易盒崽眼睛表情生成器：渲染正常角色保留的 10 种情绪 + 3 个状态联动表情，以及写轮眼角色的三勾玉打底、万花筒/永恒万花筒/轮回眼三种瞳术素材和写轮眼专属表情（sharingan_happy/angry/look_left/look_right），并转换成固件播放器用的 REYE 素材。
 
 用法（在 ESP32-S3/main/boards/qlb/yihezai/tools 目录下）：
   python gen_eyes.py                 # 重新生成全部素材：GIF 源文件写到本目录，.rle 写到 ../assets
@@ -21,12 +21,14 @@
     mangekyo          万花筒写轮眼（写轮眼角色的瞳术表情；旋转；只有 _right）
     eternal_mangekyo  永恒万花筒写轮眼（瞳术表情；旋转；只有 _right）
     rinnegan          轮回眼（瞳术表情；正圆同心环、静止单帧；只有 _right）
-    sharingan_happy / sharingan_surprised / sharingan_look_left / sharingan_look_right
+    sharingan_happy / sharingan_look_left / sharingan_look_right
                       两眼画面相同，只有 _right
-    sharingan_angry   上眼皮有倾斜，左右眼画面不同，_right 和 _left 各一份
+    sharingan_angry   上眼皮有倾斜，左右眼画面互为镜像，_right 和 _left 各一份
   写轮眼素材不是服务端情绪词：写轮眼角色下由固件按情绪/状态映射（见 eye_expression.h），
-  其中 mangekyo / eternal_mangekyo / rinnegan / angry / furious / happy / surprised 也可通过
+  其中 mangekyo / eternal_mangekyo / rinnegan / angry / furious / happy 也可通过
   self.eyes.set_expression 在写轮眼角色下临时点名
+  正常角色精简后保留的 10 个情绪词见 EXPRESSIONS；服务端 21 个标准情绪词里被精简掉的
+  11 个在固件 eye_expression.h 里作为别名映射到保留的表情（不单独出素材）。
 
 左右约定（v0.4 按真机实测修正）：主屏（加载 _right 素材）上，画面的左侧朝向另一只眼，
 外侧在画面右侧；副屏（_left）相反。也就是站在机器人正前方看，_right 是右边那只眼、
@@ -43,9 +45,10 @@ v0.2、v0.3 曾按"主屏是机器人的右眼、内侧在画面右侧"去画，
     50% 混合色），每条边缘只有 1 个过渡像素。
   - 两只眼睛分别渲染：有"内/外侧"含义的量（眼皮倾斜、配件位置）按 side 镜像；
     视线、星光、整眼抖动是画面方向，两眼保持一致（光源方向相同、看向同一处），
-    高光位置也不镜像。
+    高光位置也不镜像。眼皮倾斜 u 必须带 x 的符号（内侧为正），左右眼才是镜像的
+    外高内低/外低内高；早期版本用 abs(x) 丢了符号，结果左眼拱起、右眼凹陷。
   - 素材名最长 31 字节（固件的资产表字段宽度），情绪名不要超过 20 个字符。
-  - 正常角色的 21 个情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里
+  - 正常角色保留的 10 个情绪名同时写在固件 MCP 工具 self.eyes.set_expression 的描述里
     （YiHezai.cc 的 kExpressionHelp），增删或改名情绪时要同步修改那里；状态联动表情和
     写轮眼角色的素材名、映射关系要与固件的 eye_expression.h 保持一致。
 """
@@ -513,7 +516,8 @@ def render_eye(pose: Pose, *, side: int = 1, aa: bool = True) -> Image.Image:
         upper = []
         for x in xs:
             # 上眼皮：贴合眼白上沿的轮廓线整体下滑，越闭中间越往下弯；倾斜按内/外侧镜像
-            u = side * min(abs(x), A) / A          # 内侧为正
+            # u 必须带 x 的符号（内侧为正）：否则 tilt 会把两侧一起抬高/压低，变成拱形/凹口
+            u = side * max(-1.0, min(1.0, x / A))  # 内侧为正
             y = contour(x, True) + up_drop - 12 * close * (1 - sq) * (1 - u * u) + tilt * u
             upper.append(P(x, y))
         upper += [P(A + 30, -B - 60), P(-A - 30, -B - 60)]     # 封口要高过眼白顶点
@@ -521,7 +525,7 @@ def render_eye(pose: Pose, *, side: int = 1, aa: bool = True) -> Image.Image:
         # 下眼皮：同理，沿下沿轮廓上抬
         lower = []
         for x in xs:
-            y = contour(x, False) - lo_rise + 0.5 * tilt * (side * min(abs(x), A) / A)
+            y = contour(x, False) - lo_rise + 0.5 * tilt * (side * max(-1.0, min(1.0, x / A)))
             lower.append(P(x, y))
         lower += [P(A + 30, B + 50), P(-A - 30, B + 50)]
         m.polygon(lower, fill=0)
@@ -615,15 +619,6 @@ def _happy():
     return [Pose(shape="smile", dy=-2 * round(abs(math.sin(math.pi * i / 10)) * 3), blush=0.8) for i in range(20)]
 
 
-def _laughing():
-    """大笑：弯月眼大幅弹跳。"""
-    seq = []
-    for i in range(14):
-        up = round(abs(math.sin(math.pi * i / 7)) * 4)
-        seq.append(Pose(shape="smile", dy=-2 * up, blush=1.0))
-    return seq
-
-
 def _angry():
     """生气：眼皮内侧压低带倾斜，左右轻抖，外上角有怒气记号。"""
     base = Pose(open=0.74, tilt=0.62, iris_scale=0.9, pupil_scale=0.74, dy=6, anger=1.0)
@@ -642,24 +637,6 @@ def _sad():
     return seq
 
 
-def _crying():
-    """大哭：眼睛挤成缝，外眼角垂下泪柱，微微发抖。"""
-    a = Pose(open=0.34, squint=0.42, tilt=-0.3, tear_stream=1.0)
-    b = replace(a, dy=-2, open=0.30)
-    seq = []
-    for i in range(12):
-        seq += _hold(a if i % 2 == 0 else b, 2)
-    return seq
-
-
-def _relaxed():
-    """放松：眼睛半闭，缓慢地"呼吸"。"""
-    seq = []
-    for o in (0.52, 0.47, 0.42, 0.47):
-        seq += _hold(Pose(open=o, squint=0.15), 4)
-    return seq
-
-
 def _sleepy():
     """困：眼皮越来越沉，睡着后浮出 Z，再猛地睁开一点。"""
     seq = (_hold(Pose(open=0.60), 6) + _hold(Pose(open=0.34, zzz=1), 6) + _hold(Pose(open=0.12, zzz=2), 6)
@@ -674,38 +651,11 @@ def _surprised():
     return _hold(wide, 8) + _hold(replace(wide, open=0.92), 3) + _hold(wide, 5)
 
 
-def _shocked():
-    """震惊：瞪圆眼、瞳孔缩成一点，轻微发抖。"""
-    base = Pose(open=1.0, pupil_scale=0.32, iris_scale=0.9)
-    seq = []
-    for i in range(12):
-        seq.append(replace(base, dx=-3 if (i // 2) % 2 == 0 else 3, iris_scale=0.9 if (i // 4) % 2 == 0 else 0.86))
-    return seq
-
-
 def _thinking():
     """思考：视线抬向斜上方并停住，期间眨一次眼。"""
     mid = Pose(open=0.72, gaze_x=0.25, gaze_y=-0.3)
     up = Pose(open=0.72, gaze_x=0.5, gaze_y=-0.55)
     return _hold(Pose(open=0.72), 3) + _hold(mid, 2) + _hold(up, 8) + _blink(up) + _hold(up, 8)
-
-
-def _confused():
-    """疑惑：一只眼瞪大、一只眼眯起，外侧冒一滴汗。两眼画面不同。"""
-    def pair(sweat):
-        return (Pose(open=0.98, pupil_scale=0.8, sweat=sweat), Pose(open=0.42, tilt=0.45, gaze_x=0.2))
-    seq = []
-    for sw in (0.0, 0.35, 0.7, 1.0):
-        seq += _hold(pair(sw), 4)
-    return seq
-
-
-def _embarrassed():
-    """尴尬：视线飘向一边，脸红，一滴汗滑下。"""
-    seq = []
-    for sw in (0.0, 0.3, 0.6, 0.9):
-        seq += _hold(Pose(open=0.62, gaze_x=-0.5, blush=1.0, sweat=sw), 4)
-    return seq
 
 
 def _cool():
@@ -717,56 +667,11 @@ def _cool():
     return seq + _hold(base, 6)
 
 
-def _confident():
-    """得意：眼皮内侧微压，下眼皮抬起，星光扫过。"""
-    base = Pose(open=0.58, tilt=0.3, squint=0.15, pupil_scale=0.85)
-    seq = _hold(base, 4)
-    for t in (0.0, 0.25, 0.5, 0.75, 1.0):
-        seq.append(replace(base, sparkle=t))
-    return seq + _hold(base, 6)
-
-
 def _loving():
     """喜欢：爱心瞳孔一跳一跳，带腮红。"""
     base = Pose(open=0.8, squint=0.15, pupil="heart", blush=1.0)
     return _hold(base, 4) + _hold(replace(base, pupil_scale=1.18, open=0.74), 3) + _hold(base, 3) \
         + _hold(replace(base, pupil_scale=1.18, open=0.74), 3)
-
-
-def _kissy():
-    """亲亲：眼睛眯成柔和的缝，外侧飘起一颗小爱心。"""
-    base = Pose(open=0.5, squint=0.45, pupil_scale=0.85, blush=0.9)
-    seq = []
-    for h in (0.0, 0.33, 0.66, 1.0):
-        seq += _hold(replace(base, heart=h, dy=-2 if h == 1.0 else 0.0), 4)
-    return seq
-
-
-def _delicious():
-    """美味：满足的弯月眼，带腮红，上方星光闪烁。"""
-    seq = []
-    for i in range(16):
-        up = 2 * round(abs(math.sin(math.pi * i / 8)) * 2)
-        seq.append(Pose(shape="smile", dy=-up, blush=0.8, sparkle=(i % 8) / 7))
-    return seq
-
-
-def _silly():
-    """搞怪：斗鸡眼，两眼瞳孔一大一小，晃来晃去。两眼画面不同。"""
-    def pair(w):
-        # 两眼都看向中间：主屏（观众视角右边那只眼）的内侧在画面左侧，副屏的内侧在画面右侧
-        return (Pose(open=0.86, gaze_x=-(0.55 + w), pupil_scale=1.05), Pose(open=0.86, gaze_x=0.55 - w, pupil_scale=0.55))
-    seq = []
-    for w in (0.0, 0.08, 0.0, -0.08):
-        seq += _hold(pair(w), 3)
-    return seq
-
-
-def _funny():
-    """滑稽：一只眼瞪大冒星星，一只眼笑成缝。两眼画面不同。"""
-    a = (Pose(open=1.0, pupil="star", pupil_scale=1.0), Pose(open=0.34, squint=0.42))
-    b = (Pose(open=1.0, pupil="star", pupil_scale=0.8), Pose(open=0.30, squint=0.42))
-    return _hold(a, 3) + _hold(b, 3) + _hold(a, 3) + _hold(b, 3)
 
 
 def _winking():
@@ -800,9 +705,9 @@ SHARINGAN_BASE_EXPRESSIONS = [Expression(name, _sharingan(pattern, frames, step)
                               for name, pattern, frames, step in SHARINGAN_STYLES]
 
 # 写轮眼角色专属表情：只用三勾玉 + 眼部动作（眼皮、倾斜、视线），不加大号贴纸；
-# 只做偏激进/基础的情绪（愉悦冷笑、生气/暴怒、惊讶）和两个静态转向眼神，
-# 伤心/哭/喜欢/困等不做，固件把它们回退到三勾玉。旋转表情与三勾玉同角速度：
-# 18 帧 × 6.67° = 120°，80ms/帧，1440ms/圈。
+# 只做愉悦冷笑、生气/暴怒和两个静态转向眼神，伤心/哭/喜欢/困/惊讶等不做，
+# 固件把它们回退到三勾玉。旋转表情与三勾玉同角速度：18 帧 × 6.67° = 120°，
+# 80ms/帧，1440ms/圈。
 SHARINGAN_SPIN_FRAMES = 18
 SHARINGAN_SPIN_PERIOD = 120.0
 
@@ -834,12 +739,6 @@ def _sharingan_angry():
     return seq
 
 
-def _sharingan_surprised():
-    """写轮眼·惊讶：完全睁开、虹膜略缩（比默认三勾玉小一圈），仍见三勾玉并旋转；左右眼对称。"""
-    base = Pose(open=1.0, iris_scale=1.18, sharingan="tomoe3")
-    return [replace(base, spin=spin) for spin in _sharingan_spin()]
-
-
 def _sharingan_look(gaze):
     """写轮眼·看向一侧：视线大幅偏过去并停住，三勾玉静止单帧。"""
     return _hold(Pose(open=0.96, gaze_x=gaze, iris_scale=1.30, sharingan="tomoe3", spin=0.0), 1)
@@ -848,7 +747,6 @@ def _sharingan_look(gaze):
 SHARINGAN_EXPRESSIONS = [
     Expression("sharingan_happy", _sharingan_happy()),
     Expression("sharingan_angry", _sharingan_angry()),
-    Expression("sharingan_surprised", _sharingan_surprised()),
     Expression("sharingan_look_left", _sharingan_look(0.8)),
     Expression("sharingan_look_right", _sharingan_look(-0.8)),
 ]
@@ -880,29 +778,21 @@ STATE_EXPRESSIONS = [
 ]
 
 
-# 情绪名与小智服务端下发的情绪词一致；顺序沿用旧版 preview_all.png
+# 情绪名与小智服务端下发的情绪词一致；v0.6 精简为保留的 10 种（顺序为预览图展示顺序：
+# 平静/基础情绪 → 互动 → 思考/困倦 → 负面 → 惊讶）。服务端 21 个标准情绪词里被精简掉的
+# 11 个（laughing/funny/silly/delicious/crying/shocked/kissy/confident/confused/
+# embarrassed/relaxed）不再单独出素材，由固件 eye_expression.h 映射到保留的表情。
 EXPRESSIONS = [
-    Expression("angry", _angry()),
-    Expression("confident", _confident()),
-    Expression("cool", _cool()),
-    Expression("crying", _crying()),
-    Expression("delicious", _delicious()),
-    Expression("embarrassed", _embarrassed()),
-    Expression("funny", _funny()),
-    Expression("happy", _happy()),
-    Expression("kissy", _kissy()),
-    Expression("laughing", _laughing()),
-    Expression("loving", _loving()),
     Expression("neutral", _neutral()),
-    Expression("relaxed", _relaxed()),
-    Expression("sad", _sad()),
-    Expression("shocked", _shocked()),
-    Expression("silly", _silly()),
-    Expression("sleepy", _sleepy()),
-    Expression("surprised", _surprised()),
-    Expression("thinking", _thinking()),
+    Expression("happy", _happy()),
+    Expression("loving", _loving()),
     Expression("winking", _winking()),
-    Expression("confused", _confused()),
+    Expression("cool", _cool()),
+    Expression("thinking", _thinking()),
+    Expression("sleepy", _sleepy()),
+    Expression("sad", _sad()),
+    Expression("angry", _angry()),
+    Expression("surprised", _surprised()),
 ]
 
 

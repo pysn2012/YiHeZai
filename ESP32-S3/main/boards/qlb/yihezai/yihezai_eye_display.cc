@@ -223,8 +223,9 @@ void YiHezaiEyeDisplay::SetChatMessage(const char* role, const char* content) {
 
 void YiHezaiEyeDisplay::SetEmotion(const char* emotion) {
     if (eye_mode_) {
-        // 眼睛模式：记下情绪词，由 RefreshEyes 决定双眼动画（LLM 下发的 21 个标准
-        // 情绪词各自对应一组素材；临时表情生效期间下发情绪不会改变画面）。
+        // 眼睛模式：记下情绪词，由 RefreshEyes 决定双眼动画（正常角色保留 10 种情绪素材，
+        // 服务端 21 个标准情绪词里的旧别名映射到保留的表情；临时表情生效期间下发情绪
+        // 不会改变画面）。
         ESP_LOGI(TAG_EYE, "emotion=%s", emotion ? emotion : "(null)");
         DisplayLockGuard lock(this);  // expression_state_/眼睛切换均需持锁
         expression_state_.emotion = emotion ? emotion : "";

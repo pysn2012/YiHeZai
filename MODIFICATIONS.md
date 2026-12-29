@@ -88,3 +88,19 @@ MCP 工具、网络与 OTA 逻辑均未改动。
 | `ESP32-S3/main/boards/qlb/yihezai/README.md` | 工具表加入 `self.eyes.set_character` 并更新 `self.eyes.set_expression`；目录结构、素材数量与体积更新为 49 个约 2.10MB（2,101,892 字节）；新增「两种角色：正常角色与写轮眼角色」说明映射组、瞳术表情、回退链、图案与旋转；重写「表情怎么被触发」补充按角色校验与唤醒复位顺序；标注固件版本 2.4.105 |
 | `ESP32-S3/main/CMakeLists.txt` | 只更新素材清单、数量与体积注释（49 个约 2.10MB），构建逻辑未变 |
 | `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.104` 改为 `2.4.105` |
+
+## v0.6（2026-12-29）
+
+固件版本 `2.4.106`。精简眼睛素材：正常角色表情从 21 种减到 10 种，被删的 11 个旧情绪词仍接受并作为别名映射到保留的表情；写轮眼角色删掉 `sharingan_surprised`（惊讶回退三勾玉），只保留 `sharingan_3tomoe`、`mangekyo`、`eternal_mangekyo`、`rinnegan`、`sharingan_happy`、`sharingan_angry`、`sharingan_look_left`、`sharingan_look_right`；修正眼皮倾斜公式丢失横向符号导致左右眼变成拱形/凹口（写轮眼愤怒看起来一只三角朝上、一只朝下）的问题，正常角色的 `angry`、`sad` 也随之变为正确的左右镜像倾斜。行为与 v0.5 一致的部分：正常角色默认表情、唤醒应答、3 个状态表情、瞳术表情、叫醒复位角色、MCP 工具入参与 `duration_ms` 都不变；机器人控制、音频、网络与 OTA 逻辑未动，开机默认眼 `assets/right_eye.rle` 逐字节不变。
+
+| 文件 | 改动 |
+| --- | --- |
+| `ESP32-S3/main/boards/qlb/yihezai/eye_expression.h` | 新增 `IsKeptEmotion`（保留的 10 种：neutral / happy / sad / angry / surprised / thinking / sleepy / loving / winking / cool）、`IsLegacyEmotion`（被精简的 11 个旧词）和 `NormalAsset`（旧别名映射：laughing/funny/silly/delicious → happy，crying → sad，shocked → surprised，kissy → loving，confident → cool，confused → thinking，embarrassed/relaxed → neutral；保留词和其他词原样返回）；`IsStandardEmotion` 改为两者并集（仍为 21 个标准情绪词）；`ResolveOverride` 正常角色和写轮眼角色都接受 21 个词，正常角色经 `NormalAsset` 解析；`SharinganAsset` 去掉 `sharingan_surprised`（surprised/shocked 与其余未映射情绪、未知词一起回退 `sharingan_3tomoe`），`sharingan_happy` 组补上 `delicious`；`Select` 正常角色路径经 `NormalAsset` 映射，写轮眼路径不变 |
+| `ESP32-S3/main/boards/qlb/yihezai/YiHezai.cc` | `kExpressionHelp` 改为 10 个保留情绪（neutral / happy / sad / angry / surprised / thinking / sleepy / loving / winking / cool）；`self.eyes.set_character` 描述改为“只显示 10 种普通情绪”；`self.eyes.set_expression` 描述说明正常角色用 10 个保留名、11 个旧名仍接受并映射到保留的表情，写轮眼角色下愉悦组显示写轮眼冷笑、angry/furious 显示写轮眼生气、其余回退三勾玉；工具名、参数和默认值未变 |
+| `ESP32-S3/main/boards/qlb/yihezai/yihezai_eye_display.cc`、`.h` | 只更新注释（正常角色保留 10 种情绪、旧别名映射），显示逻辑未变 |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/gen_eyes.py` | 修正 `render_eye()` 上下眼皮倾斜公式：由 `side * min(abs(x), A) / A` 改为带符号的 `side * max(-1.0, min(1.0, x / A))`，左右眼成为真正的镜像倾斜（外眼角高、内眼角低），同时修正正常 `angry`、`sad` 和写轮眼 `sharingan_angry` 的画面；`EXPRESSIONS` 减为 10 种（neutral / happy / loving / winking / cool / thinking / sleepy / sad / angry / surprised），删除被精简的 11 种表情定义；`SHARINGAN_EXPRESSIONS` 删除 `sharingan_surprised`；文件头与预览注释同步更新 |
+| `ESP32-S3/main/boards/qlb/yihezai/assets/emotions/*.rle` | 删除 21 个不再使用的素材：`confident_left/right`（27,986 + 25,466）、`confused_left/right`（28,068 + 2,046）、`crying_left/right`（6,512 + 7,108）、`delicious_left/right`（25,232 × 2）、`embarrassed_left/right`（18,512 + 18,480）、`funny_left/right`（13,660 + 4,300）、`kissy_left/right`（19,076 × 2）、`laughing_left/right`（10,740 × 2）、`relaxed_right`（9,596）、`shocked_right`（24,336）、`silly_left/right`（18,852 + 18,328）、`sharingan_surprised_right`（216,148），共释放 549,494 字节；重新生成并覆盖 `angry_left/right`（25,988 + 25,860，原 27,260 + 24,548）、`sad_left/right`（26,534 + 27,138，原 25,258 + 28,546）、`sharingan_angry_left/right`（160,244 + 160,724，原 137,836 + 182,952），6 个文件净增 88 字节；其余 22 个素材逐字节不变。最终共 28 个文件 1,552,486 字节（约 1.55MB）：正常角色 10 情绪（16 个文件 276,854 字节）+ 3 状态（3 个文件 24,462 字节），写轮眼 8 个素材（9 个文件 1,251,170 字节） |
+| `ESP32-S3/main/boards/qlb/yihezai/tools/*.gif`、`preview_all.png` | 删除 21 个被精简素材的源 GIF，重新生成 6 个受影响素材的源 GIF，刷新 `preview_all.png`（按保留清单顺序展示 21 个表情） |
+| `ESP32-S3/main/boards/qlb/yihezai/README.md` | 工具表、目录结构、素材管线、两种角色与触发顺序全面更新为 10 个保留情绪 + 11 个旧别名、写轮眼 8 个素材 28 个文件约 1.55MB（1,552,486 字节）、`sharingan_surprised` 已删除；记录 v0.6 修正眼皮倾斜符号 bug；标注固件版本 2.4.106 |
+| `ESP32-S3/main/CMakeLists.txt` | 只更新素材清单、数量与体积注释（正常 10 情绪 + 3 状态 + 写轮眼 8 个素材，共 28 个约 1.55MB / 1,552,486 字节），构建逻辑未变 |
+| `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.105` 改为 `2.4.106` |

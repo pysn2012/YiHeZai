@@ -56,9 +56,10 @@ public:
 
     // 临时指定表情（主线程调用，例如 MCP 工具回调）：立即切到 expression 并保持
     // duration_ms 毫秒（<=0 则一直保持到被替换），期间下发的情绪不打断它，到时回到
-    // 当前角色此刻该显示的表情。expression 是语义名：正常角色只接受 21 个标准情绪；
-    // 写轮眼角色另接受 furious 和三种瞳术表情（mangekyo / eternal_mangekyo /
-    // rinnegan）。不接受的名字、或对应素材不存在时返回 false 且不改变显示。
+    // 当前角色此刻该显示的表情。expression 是语义名：正常角色接受 21 个标准情绪词
+    // （保留的 10 个 + 旧别名 11 个，旧别名映射到保留的表情）；写轮眼角色另接受
+    // furious 和三种瞳术表情（mangekyo / eternal_mangekyo / rinnegan）。不接受的名字、
+    // 或对应素材不存在时返回 false 且不改变显示。
     bool SetExpressionOverride(const std::string& expression, int duration_ms);
 
     // 切换角色（主线程调用，MCP 工具 self.eyes.set_character 回调）：character 取
