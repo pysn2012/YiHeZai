@@ -18,8 +18,10 @@
 // 优先级（高的在上）：
 //   1. 临时表情  MCP 工具 self.eyes.set_expression 点的表情，以及唤醒应答
 //   2. 眼神跟随  basic_control 转向时看向那一侧，kGazeHoldMs 毫秒内有效
-//   3. 聆听中    设备正在听用户说话
-//   4. 下发的情绪（大模型挑的情绪词），没有就是当前角色的默认表情
+//   3. 姿态联动表情 舵机只读联动（挥手/举手/双臂举起/异常/低电）触发的短时表情
+//   4. 姿态联动眼神 脖子转动带来的持续眼神方向（无时限，由联动任务刷新/回正）
+//   5. 聆听中    设备正在听用户说话
+//   6. 下发的情绪（大模型挑的情绪词），没有就是当前角色的默认表情
 
 #include <string>
 
@@ -194,8 +196,10 @@ inline std::string ResolveOverride(Character character, const std::string& expre
 struct State {
     std::string emotion;               // 最近一次下发到 SetEmotion 的情绪词（空 = 还没有）
     std::string override_expression;   // 生效中的临时表情（点的语义名或唤醒应答），空 = 没有
+    std::string linkage_expression;    // 舵机只读联动触发的短时表情（标准情绪词），空 = 没有
     Status status = Status::kOther;    // 对话状态
-    int gaze = kGazeNone;              // 生效中的眼神方向
+    int gaze = kGazeNone;              // 生效中的手动眼神方向（basic_control 转向）
+    int posture_gaze = kGazeNone;      // 脖子转动联动带来的持续眼神方向
     Character character = Character::kNormal;  // 当前角色；默认正常，被叫醒时由显示类复位
 };
 
@@ -221,6 +225,21 @@ inline std::string Select(const State& state) {
     }
     if (state.gaze != kGazeNone) {
         if (state.gaze < 0) {
+            return sharingan ? kSharinganLookLeft : kLookLeft;
+        }
+        return sharingan ? kSharinganLookRight : kLookRight;
+    }
+    if (!state.linkage_expression.empty()) {
+        const std::string resolved =
+            ResolveOverride(state.character, state.linkage_expression);
+        if (!resolved.empty()) {
+            return resolved;
+        }
+        return sharingan ? std::string(kSharinganDefault)
+                         : NormalAsset(state.linkage_expression);
+    }
+    if (state.posture_gaze != kGazeNone) {
+        if (state.posture_gaze < 0) {
             return sharingan ? kSharinganLookLeft : kLookLeft;
         }
         return sharingan ? kSharinganLookRight : kLookRight;

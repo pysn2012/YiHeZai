@@ -72,6 +72,21 @@ public:
     // 转向后没有后续命令时，保持 eye_expression::kGazeHoldMs 毫秒自动回正。
     void SetMotionGaze(int direction);
 
+    // 姿态联动眼神（主线程或只读联动任务调用）：direction 取 eye_expression 的
+    // kGazeLeft / kGazeRight，0 回正。与 SetMotionGaze 分开存放，手动转向眼神优先，
+    // 且不设自动到期（由联动任务在脖子回正或联动关闭时清除）。
+    void SetPostureGaze(int direction);
+
+    // 姿态联动触发的短时表情（只读联动任务调用）：只接受服务端标准情绪词（含 11 个
+    // 旧别名），按当前角色映射成素材（写轮眼下 happy/winking -> sharingan_happy，
+    // 其余标准词 -> 三勾玉）；立即显示 duration_ms 毫秒（<=0 则保持到替换/清除）。
+    // 优先级低于临时表情和手动眼神、高于脖子联动眼神、聆听中和下发情绪；到时自动回到
+    // 此刻该显示的表情。
+    bool SetLinkageReaction(const std::string& expression, int duration_ms);
+
+    // 清掉姿态联动短时表情并立即刷新（没有时不动画面）
+    void ClearLinkageReaction();
+
 private:
     // 隐藏 chrome、铺底色、启动右眼 GIF、建眼模式通知条，并带动副屏同步切换
     void EnterEyeMode();
@@ -102,6 +117,7 @@ private:
     eye_expression::State expression_state_;  // 下发的情绪、临时表情、状态、眼神、角色；仅持锁访问
     int64_t override_deadline_us_ = 0;        // 临时表情的截止时刻（esp_timer 时间）；仅持锁访问
     int64_t gaze_deadline_us_ = 0;            // 眼神跟随的截止时刻（esp_timer 时间）；仅持锁访问
+    int64_t linkage_deadline_us_ = 0;         // 姿态联动短时表情的截止时刻；仅持锁访问
     lv_obj_t* eye_notification_ = nullptr;      // 挂 screen 的独立通知条
     esp_timer_handle_t eye_notif_timer_ = nullptr;  // 通知自动隐藏定时器
     esp_timer_handle_t expiry_timer_ = nullptr;     // 临时表情/眼神到时清除的定时器

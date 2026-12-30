@@ -4,7 +4,7 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 （含 AEC），UART 对接舵机/轮式从机板，通过 MCP 工具暴露机器人控制与状态查询。
 
 本板卡是仓库里**唯一**的板卡实现，产品总览与构建入口见仓库根目录
-[`README_zh.md`](../../../../README_zh.md)。当前社区版固件 v0.6，版本号 `2.4.106`。
+[`README_zh.md`](../../../../README_zh.md)。当前社区版固件 v0.7，版本号 `2.4.107`。
 
 ## 对外能力（MCP 工具）
 
@@ -12,6 +12,9 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | --- | --- |
 | `self.robot.basic_control` | 控制底盘持续动作：`forward` / `backward` / `turn_left` / `turn_right` / `stop`；转向时眼睛看向要转的那一侧（见「表情怎么被触发」） |
 | `self.robot.get_message` | 按需回读从机状态（`status` / `error` / `voltage` / `temperature` / `servo` / `speed` / `battery`，`all` 取全部） |
+| `self.robot.get_pose` | 获取当前姿态与只读姿态联动状态：脖子转动/俯仰、左右手臂相对基线的角度、是否抬起、当前联动眼神、最近一次联动事件、联动是否开启。只读取状态帧，不控制舵机（见「只读姿态联动」） |
+| `self.robot.calibrate_pose` | 把当前姿态记为只读姿态联动的基线（脖子居中、手臂自然放下），并清掉当前联动眼神与联动短时表情；只读取状态帧 |
+| `self.robot.set_pose_linkage` | 打开或关闭只读姿态联动：`enabled=true/false`。关闭时清掉当前联动眼神与联动短时表情，不动用户临时表情和手动转向眼神（见「只读姿态联动」） |
 | `self.eyes.set_character` | 切换眼睛角色。`character` 取 `normal`（正常角色，默认，只显示 10 种普通情绪）或 `sharingan`（写轮眼角色，默认三勾玉写轮眼，表情偏激进，另可点瞳术表情）。切换会清掉正在显示的临时表情并立即按新角色刷新；每次被叫醒会复位为 `normal`（见「表情怎么被触发」） |
 | `self.eyes.set_expression` | 让眼睛显示指定表情。`expression`：`normal` 角色用 10 个保留的情绪名（neutral / happy / sad / angry / surprised / thinking / sleepy / loving / winking / cool）；v0.6 精简掉的 11 个旧名（laughing / funny / silly / delicious / crying / shocked / kissy / confident / confused / embarrassed / relaxed）仍接受，并映射到保留的表情（见「两种角色」）；`sharingan` 角色下情绪按写轮眼风格显示，另接受 `furious`（暴怒，与 angry 共用同一个激进表情）和 3 个瞳术表情 `mangekyo`（万花筒写轮眼）、`eternal_mangekyo`（永恒万花筒写轮眼）、`rinnegan`（轮回眼）。`duration_ms` 为保持的毫秒数（默认 5000，范围 500–60000），到时恢复到当前角色此刻该显示的表情（见「表情怎么被触发」） |
 | `self.display.revive` | 单眼或双眼变黑时重发面板初始化序列并整屏重绘，无需重启设备 |
@@ -24,11 +27,12 @@ ESP32-S3 双眼桌面机器人：双 GC9A01 240×240 圆屏作眼睛，ES8311/ES
 | 路径 | 说明 |
 | --- | --- |
 | `config.h` | 板级引脚/外设配置（串口、I2S、I2C、双屏 SPI、背光、调试开关） |
-| `YiHezai.cc` | 板级初始化（I2C/SPI/双屏/按键/MCP 工具/UART）与 `DECLARE_BOARD` 注册 |
+| `YiHezai.cc` | 板级初始化（I2C/SPI/双屏/按键/MCP 工具/UART/只读姿态联动任务）与 `DECLARE_BOARD` 注册 |
 | `yihezai_eye_display.*` | 主屏（观众视角右眼）：复用 `SpiLcdDisplay` 框架，开机即进入眼模式（见下），按角色/情绪/状态切换双眼动画；系统通知走眼模式通知条 |
 | `secondary_display.*` | 副屏（观众视角左眼）：`lvgl_port_add_disp` 挂第二块屏，播放左眼动画（素材由主屏转发） |
 | `eye_gif.*` | 眼睛动画播放器：PSRAM 双画布 + RLE 解码 + 行级脏刷新 |
-| `eye_expression.h` | 表情选择：根据当前角色、下发的情绪、临时表情、对话状态和转向眼神决定该显示哪个表情素材（纯逻辑，可在主机上单元测试） |
+| `eye_expression.h` | 表情选择：根据当前角色、下发的情绪、临时表情、对话状态、转向眼神和姿态联动决定该显示哪个表情素材（纯逻辑，可在主机上单元测试） |
+| `servo_linkage.h` | 只读姿态联动纯逻辑状态机：从状态帧的舵机角度/状态/电量推导眼神、短时表情和提示音（基线相对角度、去抖滞回、挥手/举手/双臂举起、故障/低电锁存；不依赖 ESP-IDF，可在主机上单元测试） |
 | `sync_flush.h` / `sync_flush.cc` | 双屏共享 SPI2 的同步 flush 封装：接管 esp_lcd 完成回调，DMA 完成后才放行 LVGL，消除两屏总线事务交错导致的 `spi_hal_setup_trans` assert |
 | `robot_driver.*` | 舵机板 UART 驱动：AA 55 帧协议收发与状态缓存（协议见其头文件注释） |
 | `assets/right_eye.rle` | 开机默认眼（neutral），CMake `EMBED_FILES` 嵌入 app 分区 |
@@ -153,9 +157,16 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
    前进后退或 10 秒内没有后续命令时回正。正常角色显示 `look_left` / `look_right`，写轮眼
    角色显示 `sharingan_look_left` / `sharingan_look_right`。`basic_control` 只发一帧串口
    命令，固件不知道动作何时结束，所以只能按命令触发加超时。
-3. **聆听中**：设备在听用户说话时（状态机下发"聆听中"）显示专注看对方的表情：正常角色
+3. **姿态联动短时表情**：只读姿态联动触发的手势/提醒表情（`SetLinkageReaction`），只接受
+   21 个服务端标准情绪词并按当前角色映射素材，保持 2.5–5 秒（见「只读姿态联动」）；低于
+   临时表情和手动转向眼神，高于联动眼神、聆听中和下发情绪。
+4. **姿态联动眼神**：脖子转动（状态帧 `servo[3]`）偏离基线超过阈值并去抖后带来的持续
+   眼神方向（`SetPostureGaze`），无时限，由联动任务在脖子回正、联动关闭或重新校准时清除；
+   低于联动短时表情，高于聆听中和下发情绪。手动转向眼神（第 2 项）生效期间被盖住，手动眼神
+   结束或临时表情结束时自动回落到这里。
+5. **聆听中**：设备在听用户说话时（状态机下发"聆听中"）显示专注看对方的表情：正常角色
    是 `listening`，写轮眼角色复用默认三勾玉 `sharingan_3tomoe`。说话、待命时不起作用。
-4. **下发的情绪**：大模型回复时下发情绪词，`SetEmotion` 收到后按当前角色映射并切换双眼；
+6. **下发的情绪**：大模型回复时下发情绪词，`SetEmotion` 收到后按当前角色映射并切换双眼；
    状态机每次切换状态会重发 `neutral`。正常角色旧别名按上表映射、未收录的情绪回退
    `neutral`；写轮眼角色按上面两组映射，其余和未知情绪回退 `sharingan_3tomoe`。
 
@@ -165,12 +176,70 @@ python tools/gen_eyes.py --keyframes  # 另外输出每种情绪全部不同画�
   再触发唤醒应答——正常角色的 `surprised`（0.5 秒），随后进入正常角色聆听中。
 - 当前本来就是正常角色：若此时正有临时表情在显示，则不抢它的画面（保持 v0.4 行为）；
   否则同样先愣一下（`surprised`，0.5 秒）再进入聆听。
+- 无论哪个角色，被叫醒时都会清掉姿态联动短时表情（避免唤醒应答 0.5 秒结束后又冒出手势
+  表情）；不动用户点的临时表情，联动眼神（脖子方向）仍有效，应答结束、进入聆听后若脖子
+  仍偏着则按联动眼神（第 4 项）显示。
 
 **新增或改名表情**：改 `tools/gen_eyes.py` 的表情表（`EXPRESSIONS` 情绪、
 `STATE_EXPRESSIONS` 状态表情、`SHARINGAN_STYLES` 写轮眼基础瞳术素材、
 `SHARINGAN_EXPRESSIONS` 写轮眼专属表情）并重新生成素材。正常角色保留的 10 个情绪名同时写在
 `YiHezai.cc` 的 `kExpressionHelp`（工具描述和出错提示共用，旧别名不列）；状态表情名、
 写轮眼素材名、旧别名表和情绪映射在 `eye_expression.h`，增删或改名时两处和工具描述要同步修改。
+
+### 只读姿态联动（v0.7）
+
+用舵机板状态帧里的姿态驱动眼睛和提示音，**只读**：不改 `AA 55` 帧协议、不逆向、不发送任何
+动作命令，只沿用现有的 `GET_STATUS` 查询帧。舵机板固件未开源，手臂/头/脖子的主动控制仍不做。
+
+- **轮询任务**：`robot_linkage`（优先级 2、核 0、栈 4096，`uart_init()` 之后启动）每 50ms 看一次
+  `robot_driver` 缓存的状态帧；超过 100ms 没有新状态帧就发一帧非阻塞 `GET_STATUS`
+  （`robot_request_status`），还没有任何状态帧时每 200ms 探一次。只有状态更新序号 `seq` 变化
+  （真正收到新帧）才喂给状态机，避免状态帧停发时拿旧角度累计时间。
+- **状态机**：`servo_linkage.h`（纯逻辑，主机单测在 `tests/host/pure/servo_linkage_test.cpp`），
+  输入为状态帧四路舵机角度 `servo[0..3]`（左手臂 / 右手臂 / 脖子俯仰 / 脖子转动，0.1°）、
+  `status` / `error_code` 和电量；所有判定都用相对基线的偏移，不假设舵机绝对零位。
+- **基线与校准**：首次收到有效状态帧自动校准；`self.robot.calibrate_pose` 把当前姿态重新记为
+  基线并清掉当前联动眼神/联动表情（调用前先把脖子摆正、手臂放下）。校准后才接上的舵机以第一次
+  出现的位置为基线；某个字段缺失时该字段不参与判定（不用旧角度累计）。
+- **判定与阈值**（全部常量在 `servo_linkage.h`，角度单位 0.1°、时间单位 ms）：
+
+  | 行为 | 条件 | 眼睛 / 提示音 | 保持 |
+  | --- | --- | --- | --- |
+  | 脖子眼神 | 脖子转动偏离基线 ≥ 25°（`kNeckEngageD0`）持续 150ms（`kNeckDebounceMs`）→ 看向该侧；回到偏离 < 12°（`kNeckReleaseD0`）才回正 | `look_left` / `look_right`（写轮眼用 `sharingan_look_*`），无提示音、无时限 | 持续 |
+  | 单臂挥手 | 单臂抬起后 900ms 窗口（`kWaveWindowMs`）内连续 2 次（`kWaveReversals`）反向摆动；单步 ≥ 6°（`kArmStepD0`），反向间隔 80ms（`kWaveMinReversalMs`）– 900ms；超过 900ms 的反向重新计数 | `winking` + `OGG_POPUP` | 2500ms |
+  | 单臂举起 | 单臂偏离基线 ≥ 25°（`kArmRaiseD0`）算抬起、≤ 12°（`kArmRestD0`）算放下；稳定抬起 ≥ 700ms（`kArmHoldMs`）且最近 350ms（`kArmStillMs`）没有 ≥ 6° 摆动 | `happy` + `OGG_POPUP` | 2500ms |
+  | 双臂举起 | 双臂同时抬起稳定 ≥ 400ms（`kBothArmsHoldMs`） | `loving` + `OGG_SUCCESS` | 2500ms |
+  | 故障 / 急停 | `status` 为 2（异常）或 3（急停）或 `error_code != 0` 持续 300ms（`kFaultDebounceMs`） | `error_code == 5`（欠压）：`sleepy` + `OGG_LOW_BATTERY`；其余：`surprised` + `OGG_EXCLAMATION` | 4000ms |
+  | 低电 | 电量 ≤ 15%（`kLowBatteryOnPercent`）持续 500ms（`kLowBatteryDebounceMs`）；回 ≥ 25%（`kLowBatteryOffPercent`）才解除锁存 | `sleepy` + `OGG_LOW_BATTERY` | 5000ms |
+
+  - 方向约定：`kNeckYawSign = 1` 表示脖子转动角度相对基线增大 = 向右（`look_right`，机器人自身
+    右侧）；真机相反就改成 `-1`（改完重跑主机测试并同步本说明）。
+  - 每组手势只触发一次（闩锁），全部手臂放下后解除；挥手优先于单手举起，触发挥手后不再补触发
+    举手；双臂放下其中一只后，剩下的手臂不再当作新的“单手举起”。故障/低电恢复前只提醒一次。
+  - 脖子俯仰（`servo[2]`）只记录在 `self.robot.get_pose` 里，不驱动眼神：现有素材没有向上/向下
+    看的眼神（想要俯仰联动需新增 `look_up` / `look_down` 素材）。
+- **表情通道**：`SetLinkageReaction` 只接受 21 个服务端标准情绪词（含 11 个旧别名），按当前角色
+  经 `ResolveOverride` 映射素材（正常角色按别名表；写轮眼 happy/winking 组 → `sharingan_happy`、
+  angry → `sharingan_angry`，其余 → 三勾玉），素材缺失则拒绝。到时由显示类到期定时器清除并回到
+  此刻该显示的表情；切换角色时联动通道保留并按新角色重新映射，到期时刻不变。
+- **提示音**：只通过 `Application::Schedule` 在主任务里、设备处于待命（`kDeviceStateIdle`）且
+  `IsPlaybackIdle()` 时播放；正在对话/唤醒应答/播放中就不响（眼睛仍照常联动，不补播）。
+- **开关与查询**：`self.robot.set_pose_linkage` 的 `enabled` 为 `true/false`，开机默认开启；关闭后
+  状态机仍跟踪最新姿态但不输出联动眼神/表情/提示音（关闭期间的手势/提醒事件不补播），重新打开
+  时恢复当前脖子眼神。`self.robot.get_pose` 读取当前姿态与联动状态（脖子转动/俯仰相对基线的
+  角度、左右手臂相对基线的角度与是否抬起、当前联动眼神、最近一次联动事件、开关）。
+
+**真机确认要点（v0.7 候选）**
+
+- 状态帧是否完整带 18 字节（`servo[0..3]`、`status`、`error_code`、`battery` 等）以及上报频率；
+  若某些字段恒缺/不更新，联动的对应行为不会触发（`get_pose` 会显示“未收到角度”），先把实测
+  状态帧日志/`get_message(all)` 结果反馈回来再调阈值或映射。
+- 舵机角度方向：脖子向右转时角度是增大还是减小（决定 `kNeckYawSign` 是否取 `-1`）；手臂“抬起”
+  相对放下时偏离基线的角度范围（当前 25° 进 / 12° 出是否合适）。
+- `self.robot.get_pose` / `self.robot.calibrate_pose` / `self.robot.set_pose_linkage` 的语音触发与返回。
+- 联动触发时眼睛与提示音是否正常、对话/唤醒应答期间提示音是否保持安静；`robot_linkage` 任务
+  （优先级 2、核 0）是否影响显示刷新或串口接收（串口日志查 `posture linkage event=` /
+  `posture gaze` / `linkage reaction`）。
 
 ## 开机即眼（眼模式）
 

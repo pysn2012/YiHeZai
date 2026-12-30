@@ -179,6 +179,14 @@ void YiHezaiEyeDisplay::SetStatus(const char* status) {
         // 眼模式：状态字（聆听中/说话中/时钟等）不上屏，只拿"连接中/聆听中"联动表情
         DisplayLockGuard lock(this);
         expression_state_.status = ParseStatus(status);
+        // 被叫醒时姿态联动留下的手势表情不再延续（否则唤醒应答 0.5 秒结束后会冒出来）。
+        // 只清联动通道，不动用户点的临时表情，保证 v0.4 的唤醒优先级不变。
+        if (expression_state_.status == eye_expression::Status::kConnecting &&
+            !expression_state_.linkage_expression.empty()) {
+            expression_state_.linkage_expression.clear();
+            linkage_deadline_us_ = 0;
+            ScheduleExpiry();
+        }
         // 每次被叫醒（进入"连接中"）先把角色复位为正常角色，清掉正在显示的临时表情/瞳术。
         // 必须在唤醒应答之前，保证应答用正常角色的 surprised；本来就是正常角色时不动
         // 临时表情（保持 v0.4"点了表情正在显示时不抢画面"的行为）。
@@ -318,6 +326,67 @@ void YiHezaiEyeDisplay::SetMotionGaze(int direction) {
     ESP_LOGI(TAG_EYE, "motion gaze %d", expression_state_.gaze);
 }
 
+void YiHezaiEyeDisplay::SetPostureGaze(int direction) {
+    if (!eye_mode_) {
+        return;
+    }
+    DisplayLockGuard lock(this);
+    const int next = direction < 0 ? eye_expression::kGazeLeft
+                    : direction > 0 ? eye_expression::kGazeRight
+                                    : eye_expression::kGazeNone;
+    if (expression_state_.posture_gaze == next) {
+        return;
+    }
+    expression_state_.posture_gaze = next;
+    RefreshEyes();  // 没有独立到期时刻：手动眼神/临时表情结束时自然会回到脖子方向
+    ESP_LOGI(TAG_EYE, "posture gaze %d", next);
+}
+
+bool YiHezaiEyeDisplay::SetLinkageReaction(const std::string& expression, int duration_ms) {
+    if (!eye_mode_) {
+        return false;
+    }
+    DisplayLockGuard lock(this);
+    // 联动表情只接受服务端标准情绪词（含 11 个旧别名），再按当前角色映射素材；
+    // 瞳术名、内部素材名和状态表情名都不能从联动通道进来。
+    if (!eye_expression::IsStandardEmotion(expression)) {
+        return false;
+    }
+    const std::string asset =
+        eye_expression::ResolveOverride(expression_state_.character, expression);
+    if (asset.empty()) {
+        return false;
+    }
+    void* data = nullptr;
+    size_t size = 0;
+    if (!Assets::GetInstance().GetAssetData(asset + "_right.rle", data, size)) {
+        return false;
+    }
+    expression_state_.linkage_expression = expression;
+    linkage_deadline_us_ =
+        duration_ms > 0 ? esp_timer_get_time() + static_cast<int64_t>(duration_ms) * 1000
+                        : (std::numeric_limits<int64_t>::max)();
+    ScheduleExpiry();
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "linkage reaction '%s' for %d ms", expression.c_str(), duration_ms);
+    return true;
+}
+
+void YiHezaiEyeDisplay::ClearLinkageReaction() {
+    if (!eye_mode_) {
+        return;
+    }
+    DisplayLockGuard lock(this);
+    if (expression_state_.linkage_expression.empty()) {
+        return;
+    }
+    expression_state_.linkage_expression.clear();
+    linkage_deadline_us_ = 0;
+    ScheduleExpiry();
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "linkage reaction cleared");
+}
+
 void YiHezaiEyeDisplay::ScheduleExpiry() {
     if (expiry_timer_ == nullptr) {
         return;
@@ -329,6 +398,9 @@ void YiHezaiEyeDisplay::ScheduleExpiry() {
     }
     if (expression_state_.gaze != eye_expression::kGazeNone) {
         next = std::min(next, gaze_deadline_us_);
+    }
+    if (!expression_state_.linkage_expression.empty()) {
+        next = std::min(next, linkage_deadline_us_);
     }
     esp_timer_stop(expiry_timer_);  // 重新计时；尚未启动时返回错误码，忽略
     if (next != (std::numeric_limits<int64_t>::max)()) {
@@ -350,6 +422,12 @@ void YiHezaiEyeDisplay::ExpireDueExpressions() {
     if (expression_state_.gaze != eye_expression::kGazeNone && now >= gaze_deadline_us_) {
         ESP_LOGI(TAG_EYE, "motion gaze ended");
         expression_state_.gaze = eye_expression::kGazeNone;
+        changed = true;
+    }
+    if (!expression_state_.linkage_expression.empty() && now >= linkage_deadline_us_) {
+        ESP_LOGI(TAG_EYE, "linkage reaction '%s' ended",
+                 expression_state_.linkage_expression.c_str());
+        expression_state_.linkage_expression.clear();
         changed = true;
     }
     if (changed) {

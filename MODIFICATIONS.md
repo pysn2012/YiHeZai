@@ -104,3 +104,17 @@ MCP 工具、网络与 OTA 逻辑均未改动。
 | `ESP32-S3/main/boards/qlb/yihezai/README.md` | 工具表、目录结构、素材管线、两种角色与触发顺序全面更新为 10 个保留情绪 + 11 个旧别名、写轮眼 8 个素材 28 个文件约 1.55MB（1,552,486 字节）、`sharingan_surprised` 已删除；记录 v0.6 修正眼皮倾斜符号 bug；标注固件版本 2.4.106 |
 | `ESP32-S3/main/CMakeLists.txt` | 只更新素材清单、数量与体积注释（正常 10 情绪 + 3 状态 + 写轮眼 8 个素材，共 28 个约 1.55MB / 1,552,486 字节），构建逻辑未变 |
 | `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.105` 改为 `2.4.106` |
+
+## v0.7（2026-12-30）
+
+固件版本 `2.4.107`。新增**只读姿态联动**：只消费舵机板状态帧（四路舵机角度、运行状态/错误码、电量）驱动眼神、短时表情与提示音，不发送任何舵机控制命令，不修改也不逆向 `AA 55` 帧协议（只沿用既有 `GET_STATUS` 查询帧）。机器人控制、音频、网络、OTA、全部 28 个表情素材与开机默认眼逐字节不变。
+
+| 文件 | 改动 |
+| --- | --- |
+| `ESP32-S3/main/boards/qlb/yihezai/servo_linkage.h` | 新增。只读姿态联动纯逻辑状态机（不依赖 ESP-IDF，可在主机上单测）：`Input`/`Output`/`Status`/`Linkage`、`Calibrate`/`Update`/`GetStatus`、`Event`/`Sound` 与 `EventName`/`SoundName`。首次有效状态帧自动校准，各关节只用工况相对基线的偏移（校准后新接上的舵机以首次出现位置为基线；字段缺失时不用旧角度累计）。脖子转动偏离基线 ≥25° 持续 150ms → 眼神看向该侧，回到偏离 <12° 才回正（迟滞）；手臂偏离 ≥25° 算抬起、≤12° 算放下，单臂抬起后 900ms 窗口内连续 2 次反向有效摆动（单步 ≥6°、反向间隔 80–900ms）→ 挥手 `winking`；单臂稳定抬起 ≥700ms 且最近 350ms 无 ≥6° 摆动 → `happy`；双臂同时稳定抬起 ≥400ms → `loving`；手势表情保持 2500ms，每组抬手只触发一次，全部放下后解除（挥手优先于举手；双臂放下一只后剩余手臂不再补触发单手）。异常/急停/错误码非 0 持续 300ms → 错误码 5（欠压）`sleepy`+低电音、其余 `surprised`+警告音（保持 4000ms，恢复前只提醒一次）；电量 ≤15% 持续 500ms → `sleepy`+低电音（保持 5000ms，回 ≥25% 解除锁存）。方向常量 `kNeckYawSign = 1`（角度增大 = 向右）及全部阈值均集中在文件头 |
+| `ESP32-S3/main/boards/qlb/yihezai/robot_driver.h`、`.cc` | 新增 `robot_get_state_seq`（锁内读最新状态与状态更新序号 `s_state_seq`，非阻塞）与 `robot_request_status`（只发一帧 `GET_STATUS` 查询帧、不等待应答、非阻塞）；既有帧收发、解析与状态缓存逻辑未变 |
+| `ESP32-S3/main/boards/qlb/yihezai/eye_expression.h` | `State` 增加 `linkage_expression`（姿态联动短时表情，标准情绪词）与 `posture_gaze`（脖子联动眼神）；`Select` 优先级扩展为：临时表情 > 手动转向眼神 > 姿态联动短时表情 > 姿态联动眼神 > 聆听中 > 下发情绪；联动表情经 `ResolveOverride` 按当前角色映射（写轮眼 happy/winking 组 → `sharingan_happy`、angry → `sharingan_angry`、其余 → 三勾玉）；没有联动输入时 v0.4–v0.6 的各项选择结果不变 |
+| `ESP32-S3/main/boards/qlb/yihezai/yihezai_eye_display.h`、`.cc` | 新增 `SetPostureGaze`（只改 `posture_gaze` 并刷新，无独立到期时刻）、`SetLinkageReaction`（只接受 21 个服务端标准情绪词，按当前角色解析并校验 `_right.rle` 素材存在，记录 `linkage_deadline_us_` 并排到期定时器）、`ClearLinkageReaction`；`ScheduleExpiry`/`ExpireDueExpressions` 纳入联动表情到期并带 `now >= linkage_deadline_us_` 竞态保护；`SetStatus` 进入“连接中”时清掉联动短时表情（不动用户临时表情，联动眼神保留）；`SetCharacter` 保留联动通道并按新角色重新映射（到期时刻不变）；`SetEmotion`、`SetMotionGaze`、唤醒应答与角色复位逻辑未变 |
+| `ESP32-S3/main/boards/qlb/yihezai/YiHezai.cc` | 新增 `MakeLinkageInput`/`LinkageEventChinese`/`LinkageGazeChinese`/`LinkageSoundAsset`；只读轮询任务 `PostureLinkageLoop`（`robot_linkage`，优先级 2、核 0、栈 4096，`uart_init()` 之后启动；50ms 周期，超过 100ms 没有新状态帧发一帧非阻塞 `GET_STATUS`，还没有状态帧时 200ms 探一次，只在状态序号 `seq` 变化时喂状态机）；`ApplyLinkageOutput` 驱动 `SetPostureGaze`/`SetLinkageReaction`，提示音经 `Application::Schedule` 仅当设备待命且 `IsPlaybackIdle()` 时播放；新增 MCP 工具 `self.robot.get_pose`、`self.robot.calibrate_pose`（把当前姿态记为基线并清联动眼神/联动表情）、`self.robot.set_pose_linkage`（`enabled` 布尔，默认开启；关闭时清联动眼神/短时表情且不补播关闭期间事件，重新打开恢复当前脖子眼神） |
+| `ESP32-S3/main/boards/qlb/yihezai/README.md` | 工具表加入 3 个姿态联动工具；目录结构加入 `servo_linkage.h`；触发顺序更新为 6 级并补充唤醒清联动表情说明；新增「只读姿态联动（v0.7）」说明轮询任务、基线校准、判定阈值表、方向常量、表情通道、提示音条件、开关与真机确认要点；标注固件版本 2.4.107 |
+| `ESP32-S3/CMakeLists.txt` | `PROJECT_VER` 由 `2.4.106` 改为 `2.4.107` |

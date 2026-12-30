@@ -1,10 +1,12 @@
 #include "application.h"
+#include "assets/lang_config.h"
 #include "button.h"
 #include "codecs/box_audio_codec.h"
 #include "config.h"
 #include "display/lcd_display.h"
 #include "mcp_server.h"
 #include "secondary_display.h"
+#include "servo_linkage.h"
 #include "wifi_board.h"
 #include "yihezai_eye_display.h"
 
@@ -20,6 +22,10 @@
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include <cctype>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <string_view>
 #include <misc/lv_timer.h>
 
 #include <vector>
@@ -36,6 +42,64 @@ static constexpr char kExpressionHelp[] =
     "neutral 平静, happy 开心, sad 难过, angry 生气, surprised 惊讶, thinking 思考, "
     "sleepy 困, loving 喜欢, winking 眨一只眼, cool 酷";
 
+// 只读姿态联动轮询参数（毫秒）：任务每 50ms 看一次缓存；超过 100ms 没有新状态帧就
+// 发一帧非阻塞 GET_STATUS；还没有任何状态帧时每 200ms 探一次。
+static constexpr int kRobotLinkageLoopMs = 50;
+static constexpr int kRobotLinkagePollMs = 100;
+static constexpr int kRobotLinkageIdlePollMs = 200;
+
+static servo_linkage::Input MakeLinkageInput(const robot_state_t& state) {
+    servo_linkage::Input in;
+    in.valid = state.valid;
+    in.has_arm[0] = state.has_servo[0];
+    in.arm_d0[0] = state.servo_angle[0];
+    in.has_arm[1] = state.has_servo[1];
+    in.arm_d0[1] = state.servo_angle[1];
+    in.has_neck_pitch = state.has_servo[2];
+    in.neck_pitch_d0 = state.servo_angle[2];
+    in.has_neck_yaw = state.has_servo[3];
+    in.neck_yaw_d0 = state.servo_angle[3];
+    in.has_status = true;
+    in.status = state.status;
+    in.error_code = state.error_code;
+    in.has_battery = state.has_battery;
+    in.battery_percent = state.battery_percent;
+    return in;
+}
+
+static const char* LinkageEventChinese(servo_linkage::Event event) {
+    switch (event) {
+        case servo_linkage::Event::kWave: return "挥手";
+        case servo_linkage::Event::kArmRaised: return "单手举起";
+        case servo_linkage::Event::kBothArmsUp: return "双手举起";
+        case servo_linkage::Event::kFault: return "异常提醒";
+        case servo_linkage::Event::kLowBattery: return "低电提醒";
+        case servo_linkage::Event::kNone:
+        default: return "无";
+    }
+}
+
+static const char* LinkageGazeChinese(int gaze) {
+    if (gaze < 0) {
+        return "看左侧";
+    }
+    if (gaze > 0) {
+        return "看右侧";
+    }
+    return "居中";
+}
+
+static std::string_view LinkageSoundAsset(servo_linkage::Sound sound) {
+    switch (sound) {
+        case servo_linkage::Sound::kPopup: return Lang::Sounds::OGG_POPUP;
+        case servo_linkage::Sound::kSuccess: return Lang::Sounds::OGG_SUCCESS;
+        case servo_linkage::Sound::kExclamation: return Lang::Sounds::OGG_EXCLAMATION;
+        case servo_linkage::Sound::kLowBattery: return Lang::Sounds::OGG_LOW_BATTERY;
+        case servo_linkage::Sound::kNone:
+        default: return {};
+    }
+}
+
 class YiHezai : public WifiBoard {
 private:
     i2c_master_bus_handle_t codec_i2c_bus_;
@@ -45,6 +109,11 @@ private:
     esp_lcd_panel_handle_t panel1_ = nullptr;        // 右眼面板句柄（keep-alive / revive 用）
     esp_lcd_panel_handle_t panel2_ = nullptr;        // 左眼面板句柄
     lv_timer_t* keepalive_timer_ = nullptr;          // 周期重发 DISPON，挡杂散关屏命令
+
+    // 只读姿态联动：只消费 robot_driver 缓存的状态帧，不发送任何舵机控制命令。
+    servo_linkage::Linkage posture_linkage_;
+    mutable std::mutex linkage_mutex_;               // 保护 posture_linkage_ 与 linkage_enabled_
+    bool linkage_enabled_ = true;
 
     // I2C初始化
     void InitializeI2c() {
@@ -190,6 +259,90 @@ private:
         }
     }
 
+    // ---- 只读姿态联动：任务更新 + 把结果送到显示/音频通道 ----
+    // 调用方需已持有 linkage_mutex_（保证关闭联动/校准与任务应用结果不会交叉）。
+    void ApplyLinkageOutput(const servo_linkage::Output& out) {
+        if (display_ == nullptr) {
+            return;
+        }
+        if (out.gaze_changed) {
+            display_->SetPostureGaze(out.gaze);
+        }
+        if (out.event == servo_linkage::Event::kNone) {
+            return;
+        }
+        ESP_LOGI(TAG, "posture linkage event=%s expression=%s sound=%s",
+                 servo_linkage::EventName(out.event),
+                 out.expression ? out.expression : "",
+                 servo_linkage::SoundName(out.sound));
+        if (out.expression != nullptr && out.expression[0] != '\0') {
+            display_->SetLinkageReaction(out.expression, out.duration_ms);
+        }
+        if (out.sound != servo_linkage::Sound::kNone) {
+            const std::string_view sound = LinkageSoundAsset(out.sound);
+            if (!sound.empty()) {
+                // 提示音只走主任务且只在待命、播放空闲时响，避免打断对话/唤醒应答。
+                Application::GetInstance().Schedule([sound]() {
+                    auto& app = Application::GetInstance();
+                    if (app.GetDeviceState() != kDeviceStateIdle) {
+                        return;
+                    }
+                    if (!app.GetAudioService().IsPlaybackIdle()) {
+                        return;
+                    }
+                    app.PlaySound(sound);
+                });
+            }
+        }
+    }
+
+    void PostureLinkageLoop() {
+        uint32_t last_seq = 0;
+        int64_t last_rx_ms = 0;
+        int64_t last_request_ms = -1000000;  // 首次立刻探一次状态
+        for (;;) {
+            robot_state_t state;
+            uint32_t seq = 0;
+            const int64_t now_ms = esp_timer_get_time() / 1000;
+            const bool valid = robot_get_state_seq(&state, &seq);
+            if (valid) {
+                // 只在新状态帧到来时喂给联动状态机：状态帧停发时不拿旧角度累计时间，
+                // 免得把上一次的抬手/转头误判成新动作。
+                if (seq != last_seq) {
+                    last_seq = seq;
+                    last_rx_ms = now_ms;
+                    const servo_linkage::Input input = MakeLinkageInput(state);
+                    {
+                        std::lock_guard<std::mutex> lock(linkage_mutex_);
+                        const servo_linkage::Output out =
+                            posture_linkage_.Update(input, static_cast<uint64_t>(now_ms));
+                        if (linkage_enabled_) {
+                            ApplyLinkageOutput(out);
+                        }
+                    }
+                }
+                if (now_ms - last_rx_ms >= kRobotLinkagePollMs &&
+                    now_ms - last_request_ms >= kRobotLinkagePollMs) {
+                    robot_request_status();
+                    last_request_ms = now_ms;
+                }
+            } else if (now_ms - last_request_ms >= kRobotLinkageIdlePollMs) {
+                robot_request_status();
+                last_request_ms = now_ms;
+            }
+            vTaskDelay(pdMS_TO_TICKS(kRobotLinkageLoopMs));
+        }
+    }
+
+    static void LinkageTaskEntry(void* arg) {
+        static_cast<YiHezai*>(arg)->PostureLinkageLoop();
+    }
+
+    void StartPostureLinkage() {
+        // 优先级 2、钉核 0：低于 UART RX(5)/WiFi(3) 和语音/显示链路，只做轻量计算。
+        xTaskCreatePinnedToCore(LinkageTaskEntry, "robot_linkage", 4096, this, 2, nullptr, 0);
+    }
+
     void InitializeTools() {
         auto& mcp_server = McpServer::GetInstance();
         // 基础动作控制
@@ -275,6 +428,120 @@ private:
                 // 返回的中文自然语言会作为工具结果发送给大模型,
                 // 小智最终以语音形式向用户播报该状态信息
                 return std::string(buffer);
+            });
+
+        // 只读姿态联动：只读取状态帧（不控制舵机），把脖子转动、手臂动作、故障/低电
+        // 转成眼神、短时表情和提示音。查询/校准/开关工具都只操作联动状态。
+        mcp_server.AddTool(
+            "self.robot.get_pose",
+            "获取机器人当前姿态与只读姿态联动状态：脖子转动/俯仰、左右手臂相对基线的角度、"
+            "是否抬起、当前联动眼神、最近一次联动事件、联动是否开启。"
+            "只读取舵机板状态帧，不控制任何舵机。用户问\"脖子转了多少度\"、\"手抬起来了吗\"、"
+            "\"姿态联动开着吗\"时调用。",
+            PropertyList(),
+            [this](const PropertyList& properties) -> ReturnValue {
+                robot_state_t state;
+                const bool has_state = robot_get_state(&state);
+                servo_linkage::Status link_status;
+                bool enabled = false;
+                {
+                    std::lock_guard<std::mutex> lock(linkage_mutex_);
+                    link_status = posture_linkage_.GetStatus();
+                    enabled = linkage_enabled_;
+                }
+                std::string text = std::string("姿态联动：") + (enabled ? "已开启。" : "已关闭。");
+                if (!has_state || !link_status.initialized) {
+                    text += "还没有收到舵机板状态。";
+                    return text;
+                }
+                char part[192];
+                if (link_status.have_neck_yaw) {
+                    std::snprintf(part, sizeof(part),
+                                  "脖子转动相对基线 %+.1f 度，俯仰 %+.1f 度，当前眼神：%s。",
+                                  link_status.neck_yaw_delta_d0 / 10.0f,
+                                  link_status.have_neck_pitch
+                                      ? link_status.neck_pitch_delta_d0 / 10.0f
+                                      : 0.0f,
+                                  LinkageGazeChinese(link_status.gaze));
+                } else {
+                    std::snprintf(part, sizeof(part), "脖子角度：未收到。");
+                }
+                text += part;
+                for (int i = 0; i < 2; i++) {
+                    const char* name = i == 0 ? "左手臂" : "右手臂";
+                    if (!link_status.have_arm[i]) {
+                        std::snprintf(part, sizeof(part), "%s：未收到角度。", name);
+                    } else {
+                        std::snprintf(part, sizeof(part), "%s相对基线 %+.1f 度（%s）。", name,
+                                      link_status.arm_delta_d0[i] / 10.0f,
+                                      link_status.arm_raised[i] ? "抬起" : "放下");
+                    }
+                    text += part;
+                }
+                std::snprintf(part, sizeof(part), "最近联动事件：%s。",
+                              LinkageEventChinese(link_status.last_event));
+                text += part;
+                if (state.has_battery) {
+                    std::snprintf(part, sizeof(part), "剩余电量 %d%%。",
+                                  static_cast<int>(state.battery_percent));
+                    text += part;
+                }
+                return text;
+            });
+
+        mcp_server.AddTool(
+            "self.robot.calibrate_pose",
+            "把机器人当前姿态记为只读姿态联动的基线（脖子居中、手臂自然放下的位置）。"
+            "用户说\"校准姿态\"、\"把现在的位置设为基准\"，或姿态联动方向/抬手判断不准时调用；"
+            "调用前提醒用户先把脖子摆正、手臂放下。只读取状态帧，不控制任何舵机。",
+            PropertyList(),
+            [this](const PropertyList& properties) -> ReturnValue {
+                robot_state_t state;
+                if (!robot_get_state(&state)) {
+                    return std::string("还没有收到舵机板状态，无法校准。");
+                }
+                const servo_linkage::Input input = MakeLinkageInput(state);
+                const uint64_t now_ms =
+                    static_cast<uint64_t>(esp_timer_get_time() / 1000);
+                {
+                    std::lock_guard<std::mutex> lock(linkage_mutex_);
+                    if (!posture_linkage_.Calibrate(input, now_ms)) {
+                        return std::string("姿态校准失败：状态帧无效。");
+                    }
+                    if (display_ != nullptr) {
+                        display_->SetPostureGaze(servo_linkage::kGazeNone);
+                        display_->ClearLinkageReaction();
+                    }
+                }
+                return std::string("已把当前姿态记为基线。之后脖子转动会带动眼神，"
+                                   "手臂举起/挥手/双臂举起会触发眼睛表情和提示音；"
+                                   "如果方向相反，请检查脖子转动方向或联系开发者调整。");
+            });
+
+        mcp_server.AddTool(
+            "self.robot.set_pose_linkage",
+            "打开或关闭只读姿态联动。联动只读取舵机板状态帧来驱动眼神、短时表情和提示音，"
+            "不控制任何舵机。enabled=true 打开，enabled=false 关闭（关闭时清掉当前联动的"
+            "眼神和表情）。用户说\"关闭姿态联动\"/\"打开姿态联动\"时调用。",
+            PropertyList({
+                Property("enabled", kPropertyTypeBoolean),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                const bool enabled = properties["enabled"].value<bool>();
+                {
+                    std::lock_guard<std::mutex> lock(linkage_mutex_);
+                    const bool changed = linkage_enabled_ != enabled;
+                    linkage_enabled_ = enabled;
+                    if (display_ != nullptr) {
+                        if (!enabled) {
+                            display_->SetPostureGaze(servo_linkage::kGazeNone);
+                            display_->ClearLinkageReaction();
+                        } else if (changed) {
+                            display_->SetPostureGaze(posture_linkage_.GetStatus().gaze);
+                        }
+                    }
+                }
+                return std::string(enabled ? "姿态联动已开启。" : "姿态联动已关闭。");
             });
 
         // 切换角色：正常角色（默认，保留 10 种情绪）与写轮眼角色（三勾玉打底，
@@ -370,6 +637,8 @@ public:
         // UART 最后初始化：其后台 RX 任务(优先级 5、钉核 0)若在启动早期就绪，
         // 会抢占干扰 I2C/SPI/LVGL 等组件初始化，故放在其他组件完成之后。
         uart_init();
+        // 只读姿态联动任务依赖 UART 状态缓存，放在 UART 之后；不发送舵机控制命令。
+        StartPostureLinkage();
 #endif
         // 恢复背光亮度（PwmBacklight 初始 duty=0，必须调用才能点亮屏幕）
         if (GetBacklight()) {

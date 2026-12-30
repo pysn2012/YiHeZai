@@ -153,6 +153,8 @@ bool robot_send_command(const char* data); /* 字符串动作 -> 动作码 -> �
 int robot_recv_mesg(char* const data, int max_len); /* 查询最新状态并格式化为全量中文自然语言,返回写入长度 */
 int robot_recv_mesg_ex(char* const data, int max_len, uint32_t fields_mask); /* 按字段掩码选择性格式化,返回写入长度 */
 bool robot_get_state(robot_state_t* out); /* 读取最新状态(非阻塞),成功返回 true */
+bool robot_get_state_seq(robot_state_t* out, uint32_t* seq); /* 读取最新状态及更新序号(非阻塞) */
+void robot_request_status(void); /* 仅发送 GET_STATUS 查询帧,不等待应答(非阻塞) */
 
 #ifdef __cplusplus
 }

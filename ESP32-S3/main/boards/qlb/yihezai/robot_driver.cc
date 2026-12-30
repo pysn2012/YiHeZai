@@ -403,6 +403,30 @@ bool robot_get_state(robot_state_t* out) {
     return ok;
 }
 
+/* 非阻塞读取最新状态缓存及更新序号：联动任务用序号判断有没有新帧,
+ * 避免只看角度时把同一帧重复当成新动作。 */
+bool robot_get_state_seq(robot_state_t* out, uint32_t* seq) {
+    if (out == NULL || s_state_mutex == NULL) {
+        return false;
+    }
+    bool ok = false;
+    if (xSemaphoreTake(s_state_mutex, portMAX_DELAY)) {
+        *out = s_latest_state;
+        if (seq != NULL) {
+            *seq = s_state_seq;
+        }
+        ok = s_latest_state.valid;
+        xSemaphoreGive(s_state_mutex);
+    }
+    return ok;
+}
+
+/* 只发一帧查询命令,不等待应答:供周期轮询的只读联动任务使用,不阻塞调用任务。 */
+void robot_request_status(void) {
+    uint8_t payload[1] = { ROBOT_CMD_GET_STATUS };
+    robot_send_frame(ROBOT_FRAME_CMD, payload, 1);
+}
+
 /* 锁内读取状态更新序号 */
 static uint32_t robot_state_seq_get(void) {
     uint32_t seq = 0;
