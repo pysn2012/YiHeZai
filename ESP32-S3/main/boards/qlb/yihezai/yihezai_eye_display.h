@@ -4,6 +4,7 @@
 #include "display/lcd_display.h"
 #include "eye_expression.h"
 #include "eye_gif.h"
+#include "eye_sequence.h"
 
 #include <esp_timer.h>
 #include <cstdint>
@@ -87,6 +88,22 @@ public:
     // 清掉姿态联动短时表情并立即刷新（没有时不动画面）
     void ClearLinkageReaction();
 
+    // 播放预置表情序列/瞳术演出（主线程调用，MCP 工具 self.eyes.play_sequence 用）：
+    // scene 取 eye_sequence::SceneName() 的预置名。开始前校验每一步在当前角色（写轮眼/
+    // 瞳术场景强制 sharingan）下都能解析且素材存在，否则返回 false 且不改变显示。
+    // 成功会清掉临时表情/待机小动作并立即播放第一步；写轮眼/瞳术场景播完恢复播放前的
+    // 角色，其余场景保持当前角色。被叫醒、切换角色、点名新表情或播放新场景会中断演出。
+    bool PlaySequence(const std::string& scene);
+
+    // 待机小动作入口（只读联动任务经主任务调用）：设备待命且显示层没有任何高优先级
+    // 输入（临时表情、序列演出、姿态联动表情/眼神、手动眼神、聆听中）时才接受；只认
+    // 21 个服务端标准情绪词并按当前角色映射、校验素材存在。立即显示 duration_ms 毫秒，
+    // 到时自动回到此刻该显示的表情；条件不满足或名字非法返回 false 且不改画面。
+    bool SetIdleExpression(const std::string& expression, int duration_ms);
+
+    // 当前是否满足待机小动作的前置条件（供任务侧/测试查询；只读，短暂持锁）
+    bool CanShowIdleExpression();
+
 private:
     // 隐藏 chrome、铺底色、启动右眼 GIF、建眼模式通知条，并带动副屏同步切换
     void EnterEyeMode();
@@ -97,7 +114,15 @@ private:
     // 设置临时表情并开始计时（需已持锁）：素材不存在时返回 false 且不改变显示
     bool SetOverrideLocked(const std::string& expression, int duration_ms);
 
-    // 临时表情和眼神各有截止时刻：取最早的排一次性定时器（需已持锁）
+    // 取消序列演出（需已持锁）：restore_character=true 时恢复播放前的角色（自然播完），
+    // false 时保留当前角色（被叫醒统一复位、被新表情/角色切换/新序列打断）
+    void ClearSequenceLocked(bool restore_character);
+
+    // 清掉待机小动作通道及其截止时刻（需已持锁）
+    void ClearIdleLocked();
+
+    // 临时表情、眼神、联动表情、序列步骤、待机小动作各有截止时刻：取最早的排一次性
+    // 定时器（需已持锁）
     void ScheduleExpiry();
     void ExpireDueExpressions();  // 到期定时器的回调里调用，自行持锁
 
@@ -118,6 +143,13 @@ private:
     int64_t override_deadline_us_ = 0;        // 临时表情的截止时刻（esp_timer 时间）；仅持锁访问
     int64_t gaze_deadline_us_ = 0;            // 眼神跟随的截止时刻（esp_timer 时间）；仅持锁访问
     int64_t linkage_deadline_us_ = 0;         // 姿态联动短时表情的截止时刻；仅持锁访问
+    int64_t idle_deadline_us_ = 0;            // 待机小动作的截止时刻；仅持锁访问
+    bool standby_ = false;                    // 最近一次状态字是否为待命（仅此时允许待机小动作）；仅持锁访问
+    eye_sequence::Scene sequence_scene_ = eye_sequence::Scene::kNone;  // 生效中的序列；仅持锁访问
+    int sequence_step_ = 0;                   // 当前步骤下标；仅持锁访问
+    int64_t sequence_step_deadline_us_ = 0;   // 当前步骤截止时刻；仅持锁访问
+    eye_expression::Character sequence_previous_character_ =
+        eye_expression::Character::kNormal;   // 序列开始前的角色（播完恢复）；仅持锁访问
     lv_obj_t* eye_notification_ = nullptr;      // 挂 screen 的独立通知条
     esp_timer_handle_t eye_notif_timer_ = nullptr;  // 通知自动隐藏定时器
     esp_timer_handle_t expiry_timer_ = nullptr;     // 临时表情/眼神到时清除的定时器

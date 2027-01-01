@@ -166,6 +166,38 @@ static void robot_frame_handle(uint8_t type, const uint8_t* payload, uint8_t len
             s_state_seq++;
             xSemaphoreGive(s_state_mutex);
         }
+        // 舵机原始角度变化时打一条信息级日志，便于现场核对状态帧里四路舵机字段
+        // （例如手臂原始角度是否一直为 0）。只在首次收帧、帧长变化或某路角度/连接状态
+        // 变化时输出，不随周期状态帧刷屏。
+        {
+            static bool logged = false;
+            static uint8_t logged_len = 0;
+            static bool logged_has[4] = {false, false, false, false};
+            static uint16_t logged_angle[4] = {0, 0, 0, 0};
+            bool changed = !logged || len != logged_len;
+            for (int s = 0; s < 4 && !changed; s++) {
+                if (st.has_servo[s] != logged_has[s] ||
+                    st.servo_angle[s] != logged_angle[s]) {
+                    changed = true;
+                }
+            }
+            if (changed) {
+                ESP_LOGI(TAG,
+                         "State frame len=%d servo raw(0.1deg): L=%d R=%d pitch=%d yaw=%d "
+                         "(-1=未接/未带)",
+                         (int)len,
+                         st.has_servo[0] ? (int)st.servo_angle[0] : -1,
+                         st.has_servo[1] ? (int)st.servo_angle[1] : -1,
+                         st.has_servo[2] ? (int)st.servo_angle[2] : -1,
+                         st.has_servo[3] ? (int)st.servo_angle[3] : -1);
+                logged = true;
+                logged_len = len;
+                for (int s = 0; s < 4; s++) {
+                    logged_has[s] = st.has_servo[s];
+                    logged_angle[s] = st.servo_angle[s];
+                }
+            }
+        }
         /* 周期上报帧走调试级：信息级每帧打日志会在 UART 上阻塞放大抢占时长 */
         ESP_LOGD(TAG, "State: status=%d err=%d volt=%umV temp=%dC lw=%drpm rw=%drpm bat=%d%%",
                  st.status, st.error_code, st.voltage_mv,

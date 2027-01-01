@@ -7,13 +7,15 @@
 // 输入是板级代码从 robot_state_t 摘出来的 Snapshot（单位仍是协议里的 0.1°）：
 //   - 脖子转动（servo4）相对基线的角度 -> 眼神看向左/右（带去抖和迟滞）
 //   - 左右手臂（servo1/servo2）离开基线 -> 单臂举起 / 挥手 / 双臂举起
-//   - 运行状态/错误码 -> 异常提醒；电量过低 -> 低电提醒
+//   - 运行状态/错误码 -> 异常提醒；电量 <=30% 偏低轻提醒、<=15% 强提醒（分级锁存，
+//     回充到各自解锁阈值后解除，持续不恢复时按各自周期重复提醒）
 // 基线默认取首次有效状态帧（或由 MCP 工具重新校准）；所有判定都用工况相对基线的
 // 偏移，不假设舵机绝对零位。
 //
 // 眼方向和动作方向沿用 eye_expression.h：负 = 机器人自己的左侧，正 = 右侧。
-// 协议里脖子转动角度增大对应哪一侧取决于舵机安装方向；这里约定“角度增大 = 向右”，
-// 真机若相反把 kNeckYawSign 改为 -1（测试和 README 里也有说明）。
+// v0.7 真机确认：脖子向机器人自己的左侧转时，状态帧里的脖子转动角度增大（反之减小），
+// 所以 kNeckYawSign 取 -1（角度增大 → 机器人左侧）。若以后换了安装方向导致眼神反向，
+// 把 kNeckYawSign 改回 +1 并重跑主机测试。
 
 #include <cstdint>
 
@@ -27,7 +29,7 @@ inline constexpr int kGazeRight = 1;   // 机器人自己的右侧
 inline constexpr int kNeckEngageD0 = 250;          // 脖子转动超过 25° 才开始看向一侧
 inline constexpr int kNeckReleaseD0 = 120;         // 回到 12° 以内才回正（迟滞）
 inline constexpr uint32_t kNeckDebounceMs = 150;   // 方向需要持续这么久才生效
-inline constexpr int kNeckYawSign = 1;             // +1：角度增大=右；真机相反改成 -1
+inline constexpr int kNeckYawSign = -1;            // -1：角度增大=机器人左侧（v0.7 真机确认）
 
 inline constexpr int kArmRaiseD0 = 250;            // 手臂偏离基线 25° 算抬起
 inline constexpr int kArmRestD0 = 120;             // 回到 12° 以内算放下（迟滞）
@@ -41,13 +43,21 @@ inline constexpr int kWaveReversals = 2;           // 连续反向 2 次（至�
 
 inline constexpr uint32_t kFaultDebounceMs = 300;       // 异常持续这么久才提醒
 inline constexpr uint32_t kLowBatteryDebounceMs = 500;  // 低电持续这么久才提醒
-inline constexpr uint8_t kLowBatteryOnPercent = 15;     // <=15% 触发
-inline constexpr uint8_t kLowBatteryOffPercent = 25;    // >=25% 解除锁存
+inline constexpr uint8_t kLowBatteryOnPercent = 15;     // <=15% 强提醒触发
+inline constexpr uint8_t kLowBatteryOffPercent = 25;    // >=25% 解除低电锁存
+inline constexpr uint32_t kLowBatteryRepeatMs = 5 * 60 * 1000;  // 持续低电每 5 分钟重复提醒
+
+// v0.8 分级电量：<=30% 为偏低轻提醒（<=15% 仍走上面的低电强提醒）
+inline constexpr uint32_t kBatteryWarnDebounceMs = 500;  // 偏低持续这么久才提醒
+inline constexpr uint8_t kBatteryWarnOnPercent = 30;     // <=30% 轻提醒触发
+inline constexpr uint8_t kBatteryWarnOffPercent = 40;    // >=40% 解除偏低锁存
+inline constexpr uint32_t kBatteryWarnRepeatMs = 10 * 60 * 1000;  // 持续偏低每 10 分钟重复提醒
 
 // 表情/提示音保持时长，由显示类/板级代码使用
 inline constexpr int kGestureReactionMs = 2500;
 inline constexpr int kFaultReactionMs = 4000;
 inline constexpr int kLowBatteryReactionMs = 5000;
+inline constexpr int kBatteryWarnReactionMs = 3000;
 
 // 协议里的手臂/脖子字段顺序：0 左手臂、1 右手臂、脖子俯仰、脖子转动
 struct Input {
@@ -79,7 +89,15 @@ enum class Event {
     kArmRaised,     // 单手稳定举起
     kBothArmsUp,    // 双手举起
     kFault,         // 运行异常/急停/错误码
-    kLowBattery,    // 电量过低
+    kLowBattery,    // 电量过低（<=15%，强提醒）
+    kBatteryWarn,   // 电量偏低（<=30%，轻提醒）
+};
+
+// 当前电量提醒档位（反映锁存状态，供 get_pose 等只读展示）
+enum class BatteryLevel {
+    kNone,  // 正常
+    kWarn,  // 电量偏低（<=30% 已触发，尚未回到 >=40%）
+    kLow,   // 低电（<=15% 已触发，尚未回到 >=25%）
 };
 
 struct Output {
@@ -103,6 +121,7 @@ struct Status {
     int neck_yaw_delta_d0 = 0;
     int gaze = kGazeNone;
     Event last_event = Event::kNone;
+    BatteryLevel battery_level = BatteryLevel::kNone;
 };
 
 inline const char* EventName(Event event) {
@@ -112,7 +131,17 @@ inline const char* EventName(Event event) {
         case Event::kBothArmsUp: return "both_arms_up";
         case Event::kFault: return "fault";
         case Event::kLowBattery: return "low_battery";
+        case Event::kBatteryWarn: return "battery_warn";
         case Event::kNone:
+        default: return "none";
+    }
+}
+
+inline const char* BatteryLevelName(BatteryLevel level) {
+    switch (level) {
+        case BatteryLevel::kWarn: return "warn";
+        case BatteryLevel::kLow: return "low";
+        case BatteryLevel::kNone:
         default: return "none";
     }
 }
@@ -142,7 +171,7 @@ private:
     void UpdateNeck(const Input& in, uint64_t now_ms);
     void UpdateArms(const Input& in, uint64_t now_ms, Output* out);
     void UpdateFault(const Input& in, uint64_t now_ms, Output* out);
-    void UpdateLowBattery(const Input& in, uint64_t now_ms, Output* out);
+    void UpdateBattery(const Input& in, uint64_t now_ms, Output* out);
 
     bool initialized_ = false;
 
@@ -184,6 +213,11 @@ private:
     bool low_battery_pending_ = false;
     bool low_battery_latched_ = false;
     uint64_t low_battery_since_ms_ = 0;
+    uint64_t low_battery_last_fired_ms_ = 0;
+    bool battery_warn_pending_ = false;
+    bool battery_warn_latched_ = false;
+    uint64_t battery_warn_since_ms_ = 0;
+    uint64_t battery_warn_last_fired_ms_ = 0;
 
     Event last_event_ = Event::kNone;
 };
@@ -227,6 +261,11 @@ inline bool Linkage::Calibrate(const Input& in, uint64_t now_ms) {
     low_battery_pending_ = false;
     low_battery_latched_ = false;
     low_battery_since_ms_ = 0;
+    low_battery_last_fired_ms_ = 0;
+    battery_warn_pending_ = false;
+    battery_warn_latched_ = false;
+    battery_warn_since_ms_ = 0;
+    battery_warn_last_fired_ms_ = 0;
     last_event_ = Event::kNone;
     return true;
 }
@@ -314,36 +353,99 @@ inline void Linkage::UpdateFault(const Input& in, uint64_t now_ms, Output* out) 
     out->duration_ms = kFaultReactionMs;
 }
 
-inline void Linkage::UpdateLowBattery(const Input& in, uint64_t now_ms, Output* out) {
+// 分级电量提醒：<=15% 强提醒（sleepy + 低电音，5 秒，>=25% 解锁，在 <=15% 期间每 5 分钟
+// 重复一次）；16%–30% 轻提醒（thinking + popup，3 秒，>=40% 解锁，在 16%–30% 期间每 10 分钟
+// 重复一次）。同一拍只出一个事件：强提醒触发时同时把轻提醒锁存住，避免紧接着又补一个
+// 轻提醒；强提醒每次触发也刷新轻提醒的重复基准。16%–24% 低电锁存未解除期间不叠发轻提醒，
+// 也不再重复强提醒（已高于 15% 触发线）。解锁阈值各自独立（20% 不解低电锁存、35% 不解
+// 偏低锁存），恢复顺序由充电过程自然满足。
+inline void Linkage::UpdateBattery(const Input& in, uint64_t now_ms, Output* out) {
     if (!in.has_battery) {
         return;
     }
+    // 先按回充阈值解除各自的锁存
     if (in.battery_percent >= kLowBatteryOffPercent) {
         low_battery_pending_ = false;
         low_battery_latched_ = false;
+    }
+    if (in.battery_percent >= kBatteryWarnOffPercent) {
+        battery_warn_pending_ = false;
+        battery_warn_latched_ = false;
+    }
+
+    // 强提醒（<=15%）
+    if (in.battery_percent <= kLowBatteryOnPercent) {
+        if (!low_battery_latched_) {
+            if (!low_battery_pending_) {
+                low_battery_pending_ = true;
+                low_battery_since_ms_ = now_ms;
+                return;
+            }
+            if (now_ms - low_battery_since_ms_ < kLowBatteryDebounceMs) {
+                return;
+            }
+            low_battery_pending_ = false;
+            low_battery_latched_ = true;
+            low_battery_last_fired_ms_ = now_ms;
+            // 已进入强提醒：偏低轻提醒直接锁存，不在下一拍补发
+            battery_warn_pending_ = false;
+            battery_warn_latched_ = true;
+            battery_warn_last_fired_ms_ = now_ms;
+            out->event = Event::kLowBattery;
+            out->expression = "sleepy";
+            out->sound = Sound::kLowBattery;
+            out->duration_ms = kLowBatteryReactionMs;
+            return;
+        }
+        if (now_ms - low_battery_last_fired_ms_ >= kLowBatteryRepeatMs) {
+            low_battery_last_fired_ms_ = now_ms;
+            // 强提醒也刷新轻提醒的重复基准：刚从低电充到 25%–30% 时不立刻叠发轻提醒
+            battery_warn_last_fired_ms_ = now_ms;
+            out->event = Event::kLowBattery;
+            out->expression = "sleepy";
+            out->sound = Sound::kLowBattery;
+            out->duration_ms = kLowBatteryReactionMs;
+        }
         return;
     }
-    if (in.battery_percent > kLowBatteryOnPercent) {
-        low_battery_pending_ = false;
-        return;
-    }
-    if (low_battery_latched_) {
-        return;
-    }
-    if (!low_battery_pending_) {
-        low_battery_pending_ = true;
-        low_battery_since_ms_ = now_ms;
-        return;
-    }
-    if (now_ms - low_battery_since_ms_ < kLowBatteryDebounceMs) {
-        return;
-    }
+    // 电量回到 16% 以上：取消还没到 500ms 的低电待确认，但锁存要 >=25% 才解除
     low_battery_pending_ = false;
-    low_battery_latched_ = true;
-    out->event = Event::kLowBattery;
-    out->expression = "sleepy";
-    out->sound = Sound::kLowBattery;
-    out->duration_ms = kLowBatteryReactionMs;
+    // 低电锁存还没解除（16%–24%）：已高于强提醒触发线，不重复提醒也不叠发偏低轻提醒
+    if (low_battery_latched_) {
+        battery_warn_pending_ = false;
+        return;
+    }
+
+    // 轻提醒（<=30%，仅 16%–30% 区间）
+    if (in.battery_percent <= kBatteryWarnOnPercent) {
+        if (!battery_warn_latched_) {
+            if (!battery_warn_pending_) {
+                battery_warn_pending_ = true;
+                battery_warn_since_ms_ = now_ms;
+                return;
+            }
+            if (now_ms - battery_warn_since_ms_ < kBatteryWarnDebounceMs) {
+                return;
+            }
+            battery_warn_pending_ = false;
+            battery_warn_latched_ = true;
+            battery_warn_last_fired_ms_ = now_ms;
+            out->event = Event::kBatteryWarn;
+            out->expression = "thinking";
+            out->sound = Sound::kPopup;
+            out->duration_ms = kBatteryWarnReactionMs;
+            return;
+        }
+        if (now_ms - battery_warn_last_fired_ms_ >= kBatteryWarnRepeatMs) {
+            battery_warn_last_fired_ms_ = now_ms;
+            out->event = Event::kBatteryWarn;
+            out->expression = "thinking";
+            out->sound = Sound::kPopup;
+            out->duration_ms = kBatteryWarnReactionMs;
+        }
+        return;
+    }
+    battery_warn_pending_ = false;
 }
 
 inline void Linkage::UpdateArms(const Input& in, uint64_t now_ms, Output* out) {
@@ -482,7 +584,7 @@ inline Output Linkage::Update(const Input& in, uint64_t now_ms) {
 
     UpdateFault(in, now_ms, &out);
     if (out.event == Event::kNone) {
-        UpdateLowBattery(in, now_ms, &out);
+        UpdateBattery(in, now_ms, &out);
     }
     UpdateArms(in, now_ms, &out);
 
@@ -508,6 +610,9 @@ inline Status Linkage::GetStatus() const {
     status.neck_yaw_delta_d0 = neck_yaw_delta_d0_;
     status.gaze = gaze_;
     status.last_event = last_event_;
+    status.battery_level = low_battery_latched_
+                               ? BatteryLevel::kLow
+                               : (battery_warn_latched_ ? BatteryLevel::kWarn : BatteryLevel::kNone);
     return status;
 }
 

@@ -4,6 +4,8 @@
 #include "codecs/box_audio_codec.h"
 #include "config.h"
 #include "display/lcd_display.h"
+#include "eye_sequence.h"
+#include "idle_actions.h"
 #include "mcp_server.h"
 #include "secondary_display.h"
 #include "servo_linkage.h"
@@ -23,6 +25,7 @@
 #include <esp_heap_caps.h>
 #include <cctype>
 #include <cstdio>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -74,6 +77,7 @@ static const char* LinkageEventChinese(servo_linkage::Event event) {
         case servo_linkage::Event::kBothArmsUp: return "双手举起";
         case servo_linkage::Event::kFault: return "异常提醒";
         case servo_linkage::Event::kLowBattery: return "低电提醒";
+        case servo_linkage::Event::kBatteryWarn: return "电量偏低提醒";
         case servo_linkage::Event::kNone:
         default: return "无";
     }
@@ -100,6 +104,41 @@ static std::string_view LinkageSoundAsset(servo_linkage::Sound sound) {
     }
 }
 
+// 表情序列场景的提示音（只在主任务、待命且播放空闲时响，规则与姿态联动一致）
+static std::string_view SceneSoundAsset(eye_sequence::Scene scene) {
+    switch (scene) {
+        case eye_sequence::Scene::kSharinganEvolution:
+        case eye_sequence::Scene::kTsukuyomi:
+        case eye_sequence::Scene::kAmaterasu:
+            return Lang::Sounds::OGG_EXCLAMATION;
+        case eye_sequence::Scene::kSusanoo:
+            return Lang::Sounds::OGG_SUCCESS;
+        case eye_sequence::Scene::kRollercoaster:
+        case eye_sequence::Scene::kWelcome:
+            return Lang::Sounds::OGG_POPUP;
+        case eye_sequence::Scene::kGoodnight:
+        case eye_sequence::Scene::kNone:
+        default:
+            return {};
+    }
+}
+
+// 系统时间是否已通过 OTA server_time 对时（未对时是 1970 年）；有效时输出本地小时 0–23
+static bool IdleWallClock(int* hour_out) {
+    const time_t now = time(nullptr);
+    if (now < 1700000000) {  // 2023-11-15 左右，未对时的默认时间远小于它
+        return false;
+    }
+    struct tm local_tm = {};
+    if (localtime_r(&now, &local_tm) == nullptr) {
+        return false;
+    }
+    if (hour_out != nullptr) {
+        *hour_out = local_tm.tm_hour;
+    }
+    return true;
+}
+
 class YiHezai : public WifiBoard {
 private:
     i2c_master_bus_handle_t codec_i2c_bus_;
@@ -114,6 +153,7 @@ private:
     servo_linkage::Linkage posture_linkage_;
     mutable std::mutex linkage_mutex_;               // 保护 posture_linkage_ 与 linkage_enabled_
     bool linkage_enabled_ = true;
+    idle_actions::Scheduler idle_scheduler_;         // 待机小动作调度（仅联动任务访问）
 
     // I2C初始化
     void InitializeI2c() {
@@ -330,6 +370,35 @@ private:
                 robot_request_status();
                 last_request_ms = now_ms;
             }
+            // 待机小动作（v0.8）：只在设备待命时按空闲时长与时段产生微表情，经主任务
+            // 再次确认待命/播放空闲后交给显示层；不响提示音、不抢占高优先级通道。
+            {
+                int hour = 0;
+                const bool wall_valid = IdleWallClock(&hour);
+                const bool idle_allowed =
+                    Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
+                    display_ != nullptr && display_->CanShowIdleExpression();
+                const idle_actions::Action action = idle_scheduler_.Tick(
+                    static_cast<uint64_t>(now_ms), idle_allowed, wall_valid, hour);
+                if (action.expression != nullptr && display_ != nullptr) {
+                    const std::string expression = action.expression;
+                    const int duration = action.duration_ms;
+                    Application::GetInstance().Schedule([this, expression, duration]() {
+                        auto& app = Application::GetInstance();
+                        if (app.GetDeviceState() != kDeviceStateIdle) {
+                            return;
+                        }
+                        if (!app.GetAudioService().IsPlaybackIdle()) {
+                            return;
+                        }
+                        if (display_ != nullptr &&
+                            display_->SetIdleExpression(expression, duration)) {
+                            ESP_LOGI(TAG, "idle action=%s duration=%d", expression.c_str(),
+                                     duration);
+                        }
+                    });
+                }
+            }
             vTaskDelay(pdMS_TO_TICKS(kRobotLinkageLoopMs));
         }
     }
@@ -434,8 +503,9 @@ private:
         // 转成眼神、短时表情和提示音。查询/校准/开关工具都只操作联动状态。
         mcp_server.AddTool(
             "self.robot.get_pose",
-            "获取机器人当前姿态与只读姿态联动状态：脖子转动/俯仰、左右手臂相对基线的角度、"
-            "是否抬起、当前联动眼神、最近一次联动事件、联动是否开启。"
+            "获取机器人当前姿态与只读姿态联动状态：脖子转动/俯仰、左右手臂相对基线的角度"
+            "（同时给出状态帧里的原始角度，便于核对舵机板是否上报）、是否抬起、当前联动眼神、"
+            "最近一次联动事件、联动是否开启。"
             "只读取舵机板状态帧，不控制任何舵机。用户问\"脖子转了多少度\"、\"手抬起来了吗\"、"
             "\"姿态联动开着吗\"时调用。",
             PropertyList(),
@@ -454,27 +524,43 @@ private:
                     text += "还没有收到舵机板状态。";
                     return text;
                 }
-                char part[192];
+                char part[256];
                 if (link_status.have_neck_yaw) {
-                    std::snprintf(part, sizeof(part),
-                                  "脖子转动相对基线 %+.1f 度，俯仰 %+.1f 度，当前眼神：%s。",
-                                  link_status.neck_yaw_delta_d0 / 10.0f,
-                                  link_status.have_neck_pitch
-                                      ? link_status.neck_pitch_delta_d0 / 10.0f
-                                      : 0.0f,
-                                  LinkageGazeChinese(link_status.gaze));
+                    const float pitch =
+                        link_status.have_neck_pitch ? link_status.neck_pitch_delta_d0 / 10.0f
+                                                    : 0.0f;
+                    if (state.has_servo[3]) {
+                        std::snprintf(part, sizeof(part),
+                                      "脖子转动相对基线 %+.1f 度（状态帧原始 %.1f 度），"
+                                      "俯仰 %+.1f 度，当前眼神：%s。",
+                                      link_status.neck_yaw_delta_d0 / 10.0f,
+                                      state.servo_angle[3] / 10.0f, pitch,
+                                      LinkageGazeChinese(link_status.gaze));
+                    } else {
+                        std::snprintf(part, sizeof(part),
+                                      "脖子转动相对基线 %+.1f 度（当前状态帧未带该字段），"
+                                      "俯仰 %+.1f 度，当前眼神：%s。",
+                                      link_status.neck_yaw_delta_d0 / 10.0f, pitch,
+                                      LinkageGazeChinese(link_status.gaze));
+                    }
                 } else {
                     std::snprintf(part, sizeof(part), "脖子角度：未收到。");
                 }
                 text += part;
                 for (int i = 0; i < 2; i++) {
                     const char* name = i == 0 ? "左手臂" : "右手臂";
+                    const char* raised = link_status.arm_raised[i] ? "抬起" : "放下";
                     if (!link_status.have_arm[i]) {
                         std::snprintf(part, sizeof(part), "%s：未收到角度。", name);
-                    } else {
-                        std::snprintf(part, sizeof(part), "%s相对基线 %+.1f 度（%s）。", name,
+                    } else if (state.has_servo[i]) {
+                        std::snprintf(part, sizeof(part),
+                                      "%s相对基线 %+.1f 度（状态帧原始 %.1f 度，%s）。", name,
                                       link_status.arm_delta_d0[i] / 10.0f,
-                                      link_status.arm_raised[i] ? "抬起" : "放下");
+                                      state.servo_angle[i] / 10.0f, raised);
+                    } else {
+                        std::snprintf(part, sizeof(part),
+                                      "%s相对基线 %+.1f 度（当前状态帧未带该字段，%s）。", name,
+                                      link_status.arm_delta_d0[i] / 10.0f, raised);
                     }
                     text += part;
                 }
@@ -482,8 +568,14 @@ private:
                               LinkageEventChinese(link_status.last_event));
                 text += part;
                 if (state.has_battery) {
-                    std::snprintf(part, sizeof(part), "剩余电量 %d%%。",
-                                  static_cast<int>(state.battery_percent));
+                    const char* level = "正常";
+                    if (link_status.battery_level == servo_linkage::BatteryLevel::kLow) {
+                        level = "低电提醒";
+                    } else if (link_status.battery_level == servo_linkage::BatteryLevel::kWarn) {
+                        level = "偏低提醒";
+                    }
+                    std::snprintf(part, sizeof(part), "剩余电量 %d%%，电量提醒：%s。",
+                                  static_cast<int>(state.battery_percent), level);
                     text += part;
                 }
                 return text;
@@ -600,6 +692,57 @@ private:
                            "；写轮眼角色另可用 furious、mangekyo、eternal_mangekyo、rinnegan";
                 }
                 return "眼睛已切换为表情 " + expression + "，保持 " + std::to_string(duration_ms) + " 毫秒";
+            });
+
+        // 预置眼睛表情序列/写轮眼进化与瞳术口令演出（v0.8，A1+A7）：只接受预置场景名，
+        // 不开放任意脚本；复用现有 28 个素材与角色映射，写轮眼/瞳术场景播完恢复原角色。
+        mcp_server.AddTool(
+            "self.eyes.play_sequence",
+            "播放一段预置的眼睛表情序列演出（不新增素材，约 2–4 秒）。用户说"
+            "\"进化写轮眼\"\"开写轮眼\"\"写轮眼进化\"\"生气开眼\"、\"月读\"、\"天照\"、\"须佐能乎\"、"
+            "\"情绪过山车\"、\"欢迎\"、\"晚安\"等口令时调用。scene 取值：\n"
+            "sharingan_evolution 写轮眼进化（写轮眼生气→三勾玉→万花筒→永恒万花筒→轮回眼）\n"
+            "tsukuyomi 月读（万花筒→三勾玉→万花筒→永恒万花筒→轮回眼）\n"
+            "amaterasu 天照（写轮眼生气→万花筒→永恒万花筒→轮回眼）\n"
+            "susanoo 须佐能乎（永恒万花筒→轮回眼→永恒万花筒→写轮眼生气）\n"
+            "rollercoaster 情绪过山车（开心→生气→难过→惊讶→喜欢）\n"
+            "welcome 欢迎（开心→眨眼→喜欢）\n"
+            "goodnight 晚安（困→眨眼→困）\n"
+            "写轮眼与瞳术场景演出期间会临时切到写轮眼角色，演完恢复原角色；其余场景按当前角色"
+            "映射。被叫醒、切换角色、点名新表情或播放新场景会中断演出。提示音只在待命且播放"
+            "空闲时响。",
+            PropertyList({
+                Property("scene", kPropertyTypeString),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string scene = properties["scene"].value<std::string>();
+                for (auto& c : scene) {  // 转小写,大小写不敏感
+                    c = (char)tolower((unsigned char)c);
+                }
+                if (!display_->PlaySequence(scene)) {
+                    return "不支持的演出场景：" + scene +
+                           "。可用场景：sharingan_evolution（写轮眼进化）、tsukuyomi（月读）、"
+                           "amaterasu（天照）、susanoo（须佐能乎）、rollercoaster（情绪过山车）、"
+                           "welcome（欢迎）、goodnight（晚安）";
+                }
+                eye_sequence::Scene parsed = eye_sequence::Scene::kNone;
+                if (eye_sequence::ParseScene(scene, &parsed)) {
+                    const std::string_view sound = SceneSoundAsset(parsed);
+                    if (!sound.empty()) {
+                        const std::string_view captured = sound;
+                        Application::GetInstance().Schedule([captured]() {
+                            auto& app = Application::GetInstance();
+                            if (app.GetDeviceState() != kDeviceStateIdle) {
+                                return;
+                            }
+                            if (!app.GetAudioService().IsPlaybackIdle()) {
+                                return;
+                            }
+                            app.PlaySound(captured);
+                        });
+                    }
+                }
+                return "开始播放眼睛演出：" + scene;
             });
 
         // 眼睛屏黑屏自愈：进入待命一段时间后单眼可能被杂散 DISPOFF/SLPIN 或电源

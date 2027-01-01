@@ -179,13 +179,21 @@ void YiHezaiEyeDisplay::SetStatus(const char* status) {
         // 眼模式：状态字（聆听中/说话中/时钟等）不上屏，只拿"连接中/聆听中"联动表情
         DisplayLockGuard lock(this);
         expression_state_.status = ParseStatus(status);
+        // 待机小动作只在"待命"状态：收到任何非"待命"状态字都清掉，避免进入对话还继续
+        const bool standby = status != nullptr && strcmp(status, Lang::Strings::STANDBY) == 0;
+        standby_ = standby;
+        if (!standby) {
+            ClearIdleLocked();
+        }
         // 被叫醒时姿态联动留下的手势表情不再延续（否则唤醒应答 0.5 秒结束后会冒出来）。
         // 只清联动通道，不动用户点的临时表情，保证 v0.4 的唤醒优先级不变。
-        if (expression_state_.status == eye_expression::Status::kConnecting &&
-            !expression_state_.linkage_expression.empty()) {
-            expression_state_.linkage_expression.clear();
-            linkage_deadline_us_ = 0;
-            ScheduleExpiry();
+        if (expression_state_.status == eye_expression::Status::kConnecting) {
+            if (!expression_state_.linkage_expression.empty()) {
+                expression_state_.linkage_expression.clear();
+                linkage_deadline_us_ = 0;
+            }
+            // 被叫醒也中止序列演出（不恢复演出前角色，下面按规则复位）
+            ClearSequenceLocked(false);
         }
         // 每次被叫醒（进入"连接中"）先把角色复位为正常角色，清掉正在显示的临时表情/瞳术。
         // 必须在唤醒应答之前，保证应答用正常角色的 surprised；本来就是正常角色时不动
@@ -196,13 +204,13 @@ void YiHezaiEyeDisplay::SetStatus(const char* status) {
             expression_state_.character = eye_expression::Character::kNormal;
             expression_state_.override_expression.clear();
             override_deadline_us_ = 0;
-            ScheduleExpiry();
         }
         if (eye_expression::WantsWakeAck(expression_state_)) {
             // 唤醒应答：借临时表情通道愣一下（surprised 素材缺失时下面的 RefreshEyes 照常处理）
             ESP_LOGI(TAG_EYE, "wake ack");
             SetOverrideLocked(eye_expression::kWakeAck, eye_expression::kWakeAckMs);
         }
+        ScheduleExpiry();  // 清理通道后重排到期定时器（没有到期项时只停不排）
         RefreshEyes();
         return;
     }
@@ -258,6 +266,19 @@ bool YiHezaiEyeDisplay::SetExpressionOverride(const std::string& expression, int
     if (!SetOverrideLocked(expression, duration_ms)) {
         return false;
     }
+    // 点名新表情会中断正在播放的序列演出/待机小动作（保留当前角色，不恢复到演出前角色）
+    bool cleared = false;
+    if (sequence_scene_ != eye_sequence::Scene::kNone) {
+        ClearSequenceLocked(false);
+        cleared = true;
+    }
+    if (!expression_state_.idle_expression.empty()) {
+        ClearIdleLocked();
+        cleared = true;
+    }
+    if (cleared) {
+        ScheduleExpiry();
+    }
     RefreshEyes();
     ESP_LOGI(TAG_EYE, "expression override '%s' for %d ms", expression.c_str(), duration_ms);
     return true;
@@ -282,6 +303,9 @@ bool YiHezaiEyeDisplay::SetCharacter(const std::string& character) {
     expression_state_.character = parsed;
     expression_state_.override_expression.clear();
     override_deadline_us_ = 0;
+    // 切换角色也取消正在播放的序列演出和待机小动作（不恢复到演出前角色，按新角色刷新）
+    ClearSequenceLocked(false);
+    ClearIdleLocked();
     ScheduleExpiry();  // 临时表情清掉了，眼神跟随若还在生效继续按它的截止时刻排
     RefreshEyes();
     ESP_LOGI(TAG_EYE, "character switched to '%s'", eye_expression::CharacterName(parsed));
@@ -387,6 +411,137 @@ void YiHezaiEyeDisplay::ClearLinkageReaction() {
     ESP_LOGI(TAG_EYE, "linkage reaction cleared");
 }
 
+void YiHezaiEyeDisplay::ClearSequenceLocked(bool restore_character) {
+    if (sequence_scene_ == eye_sequence::Scene::kNone &&
+        expression_state_.sequence_expression.empty()) {
+        return;
+    }
+    if (restore_character) {
+        expression_state_.character = sequence_previous_character_;
+    }
+    sequence_scene_ = eye_sequence::Scene::kNone;
+    sequence_step_ = 0;
+    sequence_step_deadline_us_ = 0;
+    expression_state_.sequence_expression.clear();
+}
+
+void YiHezaiEyeDisplay::ClearIdleLocked() {
+    if (expression_state_.idle_expression.empty() && idle_deadline_us_ == 0) {
+        return;
+    }
+    expression_state_.idle_expression.clear();
+    idle_deadline_us_ = 0;
+}
+
+bool YiHezaiEyeDisplay::PlaySequence(const std::string& scene_name) {
+    if (!eye_mode_) {
+        return false;
+    }
+    eye_sequence::Scene scene = eye_sequence::Scene::kNone;
+    if (!eye_sequence::ParseScene(scene_name, &scene)) {
+        return false;
+    }
+    const eye_sequence::Plan plan = eye_sequence::GetPlan(scene);
+    if (plan.steps == nullptr || plan.step_count <= 0 ||
+        plan.step_count > eye_sequence::kMaxSteps) {
+        return false;
+    }
+    DisplayLockGuard lock(this);
+    const eye_expression::Character target =
+        plan.forces_sharingan ? eye_expression::Character::kSharingan
+                              : expression_state_.character;
+    // 开始前检查每一步：语义名必须在目标角色下可解析、对应素材存在、时长合法。
+    // 任一步不满足就整个场景拒绝，不改变当前画面/角色。
+    for (int i = 0; i < plan.step_count; i++) {
+        const char* raw = plan.steps[i].expression;
+        if (raw == nullptr || plan.steps[i].duration_ms < eye_sequence::kMinStepMs) {
+            return false;
+        }
+        const std::string asset =
+            eye_expression::ResolveOverride(target, std::string(raw));
+        if (asset.empty()) {
+            return false;
+        }
+        void* data = nullptr;
+        size_t size = 0;
+        if (!Assets::GetInstance().GetAssetData(asset + "_right.rle", data, size)) {
+            return false;
+        }
+    }
+    // 正在播另一个序列时保留最初演出前的角色，新序列播完恢复它
+    const eye_expression::Character restore =
+        sequence_scene_ != eye_sequence::Scene::kNone ? sequence_previous_character_
+                                                      : expression_state_.character;
+    ClearSequenceLocked(false);
+    ClearIdleLocked();
+    expression_state_.override_expression.clear();
+    override_deadline_us_ = 0;
+    sequence_previous_character_ = restore;
+    expression_state_.character = target;
+    sequence_scene_ = scene;
+    sequence_step_ = 0;
+    expression_state_.sequence_expression = plan.steps[0].expression;
+    sequence_step_deadline_us_ =
+        esp_timer_get_time() + static_cast<int64_t>(plan.steps[0].duration_ms) * 1000;
+    ScheduleExpiry();
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "sequence '%s' started (steps=%d, forces_sharingan=%d)",
+             eye_sequence::SceneName(scene), plan.step_count, plan.forces_sharingan ? 1 : 0);
+    return true;
+}
+
+bool YiHezaiEyeDisplay::CanShowIdleExpression() {
+    if (!eye_mode_) {
+        return false;
+    }
+    DisplayLockGuard lock(this);
+    return standby_ &&
+           expression_state_.override_expression.empty() &&
+           sequence_scene_ == eye_sequence::Scene::kNone &&
+           expression_state_.linkage_expression.empty() &&
+           expression_state_.gaze == eye_expression::kGazeNone &&
+           expression_state_.posture_gaze == eye_expression::kGazeNone &&
+           expression_state_.status == eye_expression::Status::kOther &&
+           expression_state_.idle_expression.empty();
+}
+
+bool YiHezaiEyeDisplay::SetIdleExpression(const std::string& expression, int duration_ms) {
+    if (!eye_mode_ || duration_ms <= 0) {
+        return false;
+    }
+    DisplayLockGuard lock(this);
+    // 只在设备待命、没有任何高优先级输入时接受；只认 21 个标准情绪词并按当前角色映射
+    if (!standby_ || !expression_state_.override_expression.empty() ||
+        sequence_scene_ != eye_sequence::Scene::kNone ||
+        !expression_state_.linkage_expression.empty() ||
+        expression_state_.gaze != eye_expression::kGazeNone ||
+        expression_state_.posture_gaze != eye_expression::kGazeNone ||
+        expression_state_.status != eye_expression::Status::kOther ||
+        !expression_state_.idle_expression.empty()) {
+        return false;
+    }
+    if (!eye_expression::IsStandardEmotion(expression)) {
+        return false;
+    }
+    const std::string asset =
+        eye_expression::ResolveOverride(expression_state_.character, expression);
+    if (asset.empty()) {
+        return false;
+    }
+    void* data = nullptr;
+    size_t size = 0;
+    if (!Assets::GetInstance().GetAssetData(asset + "_right.rle", data, size)) {
+        return false;
+    }
+    expression_state_.idle_expression = expression;
+    idle_deadline_us_ =
+        esp_timer_get_time() + static_cast<int64_t>(duration_ms) * 1000;
+    ScheduleExpiry();
+    RefreshEyes();
+    ESP_LOGI(TAG_EYE, "idle expression '%s' for %d ms", expression.c_str(), duration_ms);
+    return true;
+}
+
 void YiHezaiEyeDisplay::ScheduleExpiry() {
     if (expiry_timer_ == nullptr) {
         return;
@@ -401,6 +556,12 @@ void YiHezaiEyeDisplay::ScheduleExpiry() {
     }
     if (!expression_state_.linkage_expression.empty()) {
         next = std::min(next, linkage_deadline_us_);
+    }
+    if (sequence_scene_ != eye_sequence::Scene::kNone) {
+        next = std::min(next, sequence_step_deadline_us_);
+    }
+    if (!expression_state_.idle_expression.empty()) {
+        next = std::min(next, idle_deadline_us_);
     }
     esp_timer_stop(expiry_timer_);  // 重新计时；尚未启动时返回错误码，忽略
     if (next != (std::numeric_limits<int64_t>::max)()) {
@@ -428,6 +589,34 @@ void YiHezaiEyeDisplay::ExpireDueExpressions() {
         ESP_LOGI(TAG_EYE, "linkage reaction '%s' ended",
                  expression_state_.linkage_expression.c_str());
         expression_state_.linkage_expression.clear();
+        changed = true;
+    }
+    if (sequence_scene_ != eye_sequence::Scene::kNone && now >= sequence_step_deadline_us_) {
+        const eye_sequence::Plan plan = eye_sequence::GetPlan(sequence_scene_);
+        bool advanced = false;
+        // 定时器可能迟到：按截止时刻连续推进，跨过的步骤不补播
+        while (sequence_scene_ != eye_sequence::Scene::kNone &&
+               sequence_step_ + 1 < plan.step_count && now >= sequence_step_deadline_us_) {
+            sequence_step_ += 1;
+            expression_state_.sequence_expression = plan.steps[sequence_step_].expression;
+            sequence_step_deadline_us_ +=
+                static_cast<int64_t>(plan.steps[sequence_step_].duration_ms) * 1000;
+            advanced = true;
+        }
+        if (sequence_scene_ != eye_sequence::Scene::kNone && now >= sequence_step_deadline_us_) {
+            // 最后一步已到：演出结束，恢复播放前的角色
+            ESP_LOGI(TAG_EYE, "sequence '%s' finished", eye_sequence::SceneName(sequence_scene_));
+            ClearSequenceLocked(true);
+            changed = true;
+        } else if (advanced) {
+            ESP_LOGI(TAG_EYE, "sequence step %d", sequence_step_);
+            changed = true;
+        }
+    }
+    if (!expression_state_.idle_expression.empty() && now >= idle_deadline_us_) {
+        ESP_LOGI(TAG_EYE, "idle expression '%s' ended",
+                 expression_state_.idle_expression.c_str());
+        ClearIdleLocked();
         changed = true;
     }
     if (changed) {

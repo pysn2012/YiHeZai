@@ -17,11 +17,13 @@
 //
 // 优先级（高的在上）：
 //   1. 临时表情  MCP 工具 self.eyes.set_expression 点的表情，以及唤醒应答
-//   2. 眼神跟随  basic_control 转向时看向那一侧，kGazeHoldMs 毫秒内有效
-//   3. 姿态联动表情 舵机只读联动（挥手/举手/双臂举起/异常/低电）触发的短时表情
-//   4. 姿态联动眼神 脖子转动带来的持续眼神方向（无时限，由联动任务刷新/回正）
-//   5. 聆听中    设备正在听用户说话
-//   6. 下发的情绪（大模型挑的情绪词），没有就是当前角色的默认表情
+//   2. 序列演出  MCP 工具 self.eyes.play_sequence 播放的预置表情序列/瞳术演出的当前一步
+//   3. 眼神跟随  basic_control 转向时看向那一侧，kGazeHoldMs 毫秒内有效
+//   4. 姿态联动表情 舵机只读联动（挥手/举手/双臂举起/异常/低电/电量偏低）触发的短时表情
+//   5. 姿态联动眼神 脖子转动带来的持续眼神方向（无时限，由联动任务刷新/回正）
+//   6. 聆听中    设备正在听用户说话
+//   7. 待机小动作 设备待命且无任何高优先级输入时的短暂微表情（到时回到下发情绪）
+//   8. 下发的情绪（大模型挑的情绪词），没有就是当前角色的默认表情
 
 #include <string>
 
@@ -196,7 +198,9 @@ inline std::string ResolveOverride(Character character, const std::string& expre
 struct State {
     std::string emotion;               // 最近一次下发到 SetEmotion 的情绪词（空 = 还没有）
     std::string override_expression;   // 生效中的临时表情（点的语义名或唤醒应答），空 = 没有
+    std::string sequence_expression;   // 生效中的序列演出当前一步（语义名），空 = 没有序列
     std::string linkage_expression;    // 舵机只读联动触发的短时表情（标准情绪词），空 = 没有
+    std::string idle_expression;       // 待机小动作的语义表情（标准情绪词），空 = 没有
     Status status = Status::kOther;    // 对话状态
     int gaze = kGazeNone;              // 生效中的手动眼神方向（basic_control 转向）
     int posture_gaze = kGazeNone;      // 脖子转动联动带来的持续眼神方向
@@ -223,6 +227,13 @@ inline std::string Select(const State& state) {
         // 由显示类回退 neutral）
         return sharingan ? std::string(kSharinganDefault) : NormalAsset(state.override_expression);
     }
+    if (!state.sequence_expression.empty()) {
+        const std::string resolved = ResolveOverride(state.character, state.sequence_expression);
+        if (!resolved.empty()) {
+            return resolved;
+        }
+        return sharingan ? std::string(kSharinganDefault) : NormalAsset(state.sequence_expression);
+    }
     if (state.gaze != kGazeNone) {
         if (state.gaze < 0) {
             return sharingan ? kSharinganLookLeft : kLookLeft;
@@ -246,6 +257,13 @@ inline std::string Select(const State& state) {
     }
     if (state.status == Status::kListening) {
         return sharingan ? kSharinganDefault : kListening;
+    }
+    if (!state.idle_expression.empty()) {
+        const std::string resolved = ResolveOverride(state.character, state.idle_expression);
+        if (!resolved.empty()) {
+            return resolved;
+        }
+        return sharingan ? std::string(kSharinganDefault) : NormalAsset(state.idle_expression);
     }
     if (sharingan) {
         return state.emotion.empty() ? std::string(kSharinganDefault) : SharinganAsset(state.emotion);
